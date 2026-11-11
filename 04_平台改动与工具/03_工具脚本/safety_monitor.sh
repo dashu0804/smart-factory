@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 安全看护：每 60 s 采样 GPU 温度/显存、内存、磁盘、电池；越界则杀掉训练并写 STOP 标记。
-LOG=/home/y7000/leisaac/logs/safety.log
-STOP=/home/y7000/leisaac/logs/STOP_REASON.txt
-cd /home/y7000/leisaac || exit 1
+ROOT="${LEISAAC_ROOT:-$HOME/leisaac}"
+LOG="$ROOT/logs/safety.log"
+STOP="$ROOT/logs/STOP_REASON.txt"
+cd "$ROOT" || { echo "找不到项目根 $ROOT，可用 LEISAAC_ROOT 指定" >&2; exit 1; }
 : > "$LOG"
 BAT=$(upower -e 2>/dev/null | grep -m1 BAT)
 

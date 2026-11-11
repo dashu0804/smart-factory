@@ -1,7 +1,7 @@
 """数据集体检：是否满足（LeRobot / ACT / pi0）训练的基本条件。
 
 用法：
-    ~/miniconda3/envs/leisaac-lerobot-sim/bin/python /home/y7000/analyze_dataset.py <hdf5>
+    ~/miniconda3/envs/leisaac-lerobot-sim/bin/python tools/analyze_dataset.py <hdf5>
 """
 import sys
 

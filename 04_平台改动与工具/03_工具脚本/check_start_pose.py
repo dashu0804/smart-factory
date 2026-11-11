@@ -1,7 +1,7 @@
 """作业位体检：对比 y=0.85（旧的）与 y=0.95（新的）时，左右臂到各货物的距离。
 
 用法：
-  cd ~/leisaac && ~/isaac-sim-6.0.1/python.sh -c "exec(open('/home/y7000/check_start_pose.py').read())"
+  cd ~/leisaac && ~/isaac-sim-6.0.1/python.sh -c "exec(open('tools/check_start_pose.py').read())"
 """
 import argparse
 import math

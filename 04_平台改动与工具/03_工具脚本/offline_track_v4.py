@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """离线 tracking 测试 v4：逐帧喂数据集真观测，看预测动作与 GT 的偏差按段落分布。
 
-用法：~/miniconda3/envs/leisaac-lerobot-sim/bin/python /home/y7000/offline_track_v4.py --episodes 0,5 --stride 10
+用法：~/miniconda3/envs/leisaac-lerobot-sim/bin/python tools/offline_track_v4.py --episodes 0,5 --stride 10
 """
 from __future__ import annotations
 

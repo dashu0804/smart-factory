@@ -1,7 +1,7 @@
 """验证"香蕉随机摆位"：连续 reset 6 次，打印每次的香蕉位置 / 离右臂基座距离 / 离收纳盒距离。
 
 用法：
-  cd ~/leisaac && ~/isaac-sim-6.0.1/python.sh -c "exec(open('/home/y7000/test_random_layout.py').read())"
+  cd ~/leisaac && ~/isaac-sim-6.0.1/python.sh -c "exec(open('tools/test_random_layout.py').read())"
 """
 
 import argparse
