@@ -48,7 +48,7 @@ parser.add_argument("--horizon", type=int, default=20, help="每收到一个 chu
 parser.add_argument("--start_x", type=float, default=2.70)
 parser.add_argument("--start_y", type=float, default=0.95)
 parser.add_argument("--start_yaw", type=float, default=math.pi)
-parser.add_argument("--out", type=str, default="/home/y7000/eval_act_sf")
+parser.add_argument("--out", type=str, default="eval_act_sf")
 parser.add_argument("--dump_every", type=int, default=30, help="每 N 步打印一次状态")
 parser.add_argument("--save_frames", action="store_true", help="保存首尾 front 相机帧用于肉眼检查")
 parser.add_argument(
