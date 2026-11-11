@@ -1,0 +1,73 @@
+# ===== 兜底安全网 =====
+# 本仓库内容为人工筛选后放入，理论上不会命中以下规则。
+# 保留它们的目的是：后续新增文件时，凭据与大数据不会被误提交。
+
+# ---- 凭据类，永不入库 ----
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*_ed25519*
+*.kdbx
+.env
+*.env
+credentials*
+*secret*
+*token*
+.npmrc
+.pypirc
+
+# ---- 数据与模型，永不入库 ----
+*.hdf5
+*.h5
+*.bag
+*.mcap
+*.db3
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.engine
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.iso
+*.img
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+
+# ---- 运行产物 ----
+*.log
+logs/
+outputs/
+wandb/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+node_modules/
+
+# ---- 编辑器与系统 ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 本地临时 ----
+tmp/
+temp/
+*.tmp
+*.bak
+
+# ---- 例外：赛项规则原件 ----
+# 官方规则压缩包体积可控，且是规则文本的权威来源，予以保留
+!01_规则与赛制/01_常规赛规则.zip

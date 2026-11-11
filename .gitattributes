@@ -1,0 +1,25 @@
+# 统一换行符：避免 Windows 队友把 shell 脚本改成 CRLF 导致无法执行
+* text=auto eol=lf
+
+*.sh    text eol=lf
+*.py    text eol=lf
+*.md    text eol=lf
+*.txt   text eol=lf
+*.yaml  text eol=lf
+*.yml   text eol=lf
+*.json  text eol=lf
+
+# Windows 批处理必须保持 CRLF
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+
+# 二进制文件不做换行符转换，也不参与文本 diff
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.pdf  binary
+*.zip  binary
+*.hdf5 binary
+
+# 中文文档在 GitHub 上按普通文本渲染即可，不做语言标注推断
+*.md linguist-documentation
