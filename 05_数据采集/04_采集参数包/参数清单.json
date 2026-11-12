@@ -1,0 +1,319 @@
+{
+  "meta": {
+    "name": "LeIsaac 智慧工厂 · 双臂键盘遥操数据采集参数包",
+    "version": "2026-11-12",
+    "generated_by": "参数包生成脚本（人工核对）",
+    "baseline_platform": "LeIsaac-SmartFactory-Simulator_2026-10-31_01.zip",
+    "required_official_patches_in_order": [
+      "1026-01",
+      "1028-01",
+      "1028-02",
+      "1028-03",
+      "1029-01",
+      "1031-01"
+    ],
+    "repo_root_example": "/home/<user>/leisaac",
+    "isaac_python": "/home/<user>/isaac-sim-6.0.1/python.sh",
+    "conda_env": "leisaac-lerobot-sim",
+    "task_id": "LeIsaac-SmartFactory-v0",
+    "scene_fingerprint": {
+      "banana_xy": [
+        2.315,
+        1.23
+      ],
+      "banana_z_spawn": 0.63,
+      "banana_z_settled": 0.598,
+      "right_arm_root": [
+        2.633,
+        1.139,
+        0.53
+      ],
+      "crate_xy": [
+        2.285,
+        0.85
+      ],
+      "note": "若平台里香蕉不是这个位置，说明缺少 1031-01，采集到的数据与本参数包不兼容"
+    },
+    "home": "05_数据采集/04_采集参数包/"
+  },
+  "how_to_use": {
+    "step1": "跑 verify_platform.py 出体检报告（只读，不改文件）",
+    "step2": "按报告的 FAIL 项决定：只有数值类不符 → apply_params.py --only-values；有结构性缺失 → apply_params.py（会先整目录备份）",
+    "step3": "再跑一次 verify_platform.py，必须全 PASS 才开始采集",
+    "step4": "按 03_采集作业卡.md 的参数改 reproduce/collect.env 并开始采集"
+  },
+  "params": [
+    {
+      "id": "P01",
+      "title": "键盘事件兼容（Isaac Sim 6.0.1 必需）",
+      "file": "source/leisaac/leisaac/devices/device_base.py",
+      "type": "file",
+      "why": "Isaac Sim 6.0.1 的 carb 回调里 event.input 是字符串、event.type 不是枚举，官方代码 `event.input.name` 会抛 AttributeError（旧版采集日志里出现过 345 次），结果 B/R/N 全失效、机械臂根本接不进来。本补丁新增 _key_name() / _key_event_kind() 两个兼容函数。",
+      "verify": "grep -n '_key_name' source/leisaac/leisaac/devices/device_base.py 应有定义且在 _on_keyboard_event 中被调用"
+    },
+    {
+      "id": "P02",
+      "title": "闭爪锁存模块（新增文件）",
+      "file": "source/leisaac/leisaac/devices/keyboard/gripper_latch.py",
+      "type": "create",
+      "why": "键盘是'点一下就松'，夹爪每帧只加一点增量，松手就不再加力 → 香蕉会滑。锁存把'按一次 O'变成'持续夹紧'，并在接触后自动早刹车 + 预压（0.02 rad ≈ 0.7 N·m），避免夹爆穿模被弹飞。",
+      "verify": "python3 -c \"import ast,sys;ast.parse(open('source/leisaac/leisaac/devices/keyboard/gripper_latch.py').read())\""
+    },
+    {
+      "id": "P03",
+      "title": "键盘接线：灵敏度 + 锁存 + 卡键看门狗 + 0 键急救",
+      "file": "source/leisaac/leisaac/devices/keyboard/bi_so101_keyboard.py",
+      "type": "file",
+      "why": "把 P02 的锁存接到 U/O 键；新增'某键按住超过 N 帧就当松开'的看门狗（去点终端导致 Isaac 窗口失焦时 keyup 丢失，会造出连续 120 帧 +0.15 的废数据）；新增 0 键一键清空所有按键增量。",
+      "verify": "grep -c 'GripperLatch\\|_max_hold_frames' source/leisaac/leisaac/devices/keyboard/bi_so101_keyboard.py ≥ 2"
+    },
+    {
+      "id": "P04",
+      "title": "单臂键盘同构（用双臂时可选）",
+      "file": "source/leisaac/leisaac/devices/keyboard/so101_keyboard.py",
+      "type": "file",
+      "why": "与 P03 同构，单臂设备用；双臂采集不需要它，但保留一致的灵敏度/锁存行为可避免误用单臂时行为不一致。",
+      "verify": "grep -c 'GripperLatch' source/leisaac/leisaac/devices/keyboard/so101_keyboard.py ≥ 1"
+    },
+    {
+      "id": "P05",
+      "title": "键盘平移灵敏度 pos_sensitivity",
+      "file": "source/leisaac/leisaac/devices/keyboard/bi_so101_keyboard.py",
+      "type": "regex",
+      "pattern": "self\\.pos_sensitivity\\s*=\\s*[0-9.]+\\s*\\*\\s*sensitivity",
+      "replace": "self.pos_sensitivity = 0.01 * sensitivity",
+      "value": "0.01",
+      "why": "末端每帧平移 1 cm，30 Hz 下 ≈0.3 m/s。调大容易一按就冲过头。",
+      "verify": "grep -n 'pos_sensitivity = ' 该文件"
+    },
+    {
+      "id": "P06",
+      "title": "键盘关节灵敏度 joint_sensitivity（肩转/夹爪）",
+      "file": "source/leisaac/leisaac/devices/keyboard/bi_so101_keyboard.py",
+      "type": "regex",
+      "pattern": "self\\.joint_sensitivity\\s*=\\s*[0-9.]+\\s*\\*\\s*sensitivity",
+      "replace": "self.joint_sensitivity = 0.15 * sensitivity",
+      "value": "0.15",
+      "why": "8.6°/帧。这是'点控'现象的来源之一——按一下就跳 8.6°，因此不建议再调大；需要更细时调小到 0.05（2.9°/帧）并延长按住帧数。",
+      "verify": "grep -n 'joint_sensitivity = ' 该文件"
+    },
+    {
+      "id": "P07",
+      "title": "键盘腕部旋转灵敏度 rot_sensitivity",
+      "file": "source/leisaac/leisaac/devices/keyboard/bi_so101_keyboard.py",
+      "type": "regex",
+      "pattern": "self\\.rot_sensitivity\\s*=\\s*[0-9.]+\\s*\\*\\s*sensitivity",
+      "replace": "self.rot_sensitivity = 0.15 * sensitivity",
+      "value": "0.15",
+      "why": "腕部姿态每帧 8.6°，比肩转更容易'一转就过头'。转腕要分 2~3 次小幅点按。",
+      "verify": "grep -n 'rot_sensitivity = ' 该文件"
+    },
+    {
+      "id": "P08",
+      "title": "卡键看门狗阈值 max_hold_frames",
+      "file": "source/leisaac/leisaac/devices/keyboard/bi_so101_keyboard.py",
+      "type": "regex",
+      "pattern": "LEISAAC_KEY_MAX_HOLD\",\\s*\"[0-9]+\"",
+      "replace": "LEISAAC_KEY_MAX_HOLD\", \"90\"",
+      "value": "90 帧（3 s @30Hz）",
+      "why": "按住超过 3 秒就判定 keyup 丢失、自动松开。副作用：单键不要按超过 3 秒（正常操作每下 3~6 帧，离得很远）。",
+      "verify": "grep -n 'LEISAAC_KEY_MAX_HOLD' 该文件"
+    },
+    {
+      "id": "P09",
+      "title": "夹爪锁存：闭合步长 close_step",
+      "file": "source/leisaac/leisaac/devices/keyboard/gripper_latch.py",
+      "type": "regex",
+      "pattern": "close_step:\\s*float\\s*=\\s*[0-9.]+",
+      "replace": "close_step: float = 0.05",
+      "value": "0.05 rad/步",
+      "why": "原 0.15 一步 8.6°，8 帧就夹到底 —— 实测会把香蕉顶飞（单帧跳 10 cm）。0.05 给'早刹车'留出反应时间。",
+      "verify": "python3 -c \"import inspect,sys;sys.path.insert(0,'source/leisaac');from leisaac.devices.keyboard.gripper_latch import GripperLatch;print(inspect.signature(GripperLatch.__init__))\""
+    },
+    {
+      "id": "P10",
+      "title": "夹爪锁存：夹紧预压 preload",
+      "file": "source/leisaac/leisaac/devices/keyboard/gripper_latch.py",
+      "type": "regex",
+      "pattern": "preload:\\s*float\\s*=\\s*[0-9.]+",
+      "replace": "preload: float = 0.02",
+      "value": "0.02 rad ≈ 0.7 N·m",
+      "why": "保持阶段的下压量，就是'力度旋钮'。0.03 时实测指力矩达 19.5 N·m（超过执行器上限 10 N·m）→ 深度穿模 → 香蕉抽搐。0.02 刚好。运行时可用 - / 键实时改。",
+      "verify": "同上（看 preload 默认值）"
+    },
+    {
+      "id": "P11",
+      "title": "夹爪锁存：早刹车判定比例 contact_ratio",
+      "file": "source/leisaac/leisaac/devices/keyboard/gripper_latch.py",
+      "type": "regex",
+      "pattern": "contact_ratio:\\s*float\\s*=\\s*[0-9.]+",
+      "replace": "contact_ratio: float = 0.65",
+      "value": "0.65",
+      "why": "实际转角 < 65%×下发量 ⇒ 判定夹到东西了，立刻停手。比例越小刹车越早（越保守）。",
+      "verify": "同上"
+    },
+    {
+      "id": "P12",
+      "title": "夹爪锁存：预压斜坡 settle_steps",
+      "file": "source/leisaac/leisaac/devices/keyboard/gripper_latch.py",
+      "type": "regex",
+      "pattern": "settle_steps:\\s*int\\s*=\\s*\\d+",
+      "replace": "settle_steps: int = 12",
+      "value": "12 步 ≈ 0.4 s",
+      "why": "接触后不要一步怼满，0.4 s 内线性加力，给物理引擎留时间，避免瞬时穿透。",
+      "verify": "同上"
+    },
+    {
+      "id": "P13",
+      "title": "夹爪锁存：被顶开时的单步回推上限 max_hold_step",
+      "file": "source/leisaac/leisaac/devices/keyboard/gripper_latch.py",
+      "type": "regex",
+      "pattern": "max_hold_step:\\s*float\\s*=\\s*[0-9.]+",
+      "replace": "max_hold_step: float = 0.04",
+      "value": "0.04 rad/步",
+      "why": "香蕉在指间打转时会把夹爪顶开，这个上限防止'追着顶回去'造成抖动。",
+      "verify": "同上"
+    },
+    {
+      "id": "P14",
+      "title": "相机预览面板降采样 downscale",
+      "file": "source/leisaac/leisaac/utils/camera_view.py",
+      "type": "file",
+      "why": "面板默认按 320×240 全尺寸上传，每帧 3 张约 3.15 ms / 27.6 MB/s；downscale=2 后 0.7 ms / 6.9 MB/s，画面照样能看，省下的 CPU 给物理。",
+      "verify": "grep -n 'downscale' source/leisaac/leisaac/utils/camera_view.py"
+    },
+    {
+      "id": "P15",
+      "title": "抓取摩擦系数 GRASP_FRICTION",
+      "file": "source/leisaac/leisaac/tasks/smart_factory/smart_factory_env_cfg.py",
+      "type": "regex",
+      "pattern": "LEISAAC_GRASP_FRICTION\",\\s*\"[0-9.]+\"",
+      "replace": "LEISAAC_GRASP_FRICTION\", \"1.2\"",
+      "value": "1.2（官方 1029-01 是 3.0）",
+      "why": "3.0 时指力矩达 19.5 N·m（执行器上限 10），等于硬怼进香蕉里 → 抽搐/挤飞/反拖机械臂。1.2 时 0.96 N·m，刚好夹住。★ 这是本地唯一与官方补丁不一致的物理参数，全队必须统一。",
+      "verify": "grep -n 'GRASP_FRICTION' 该文件；或跑 04 脚本看 material 值"
+    },
+    {
+      "id": "P16",
+      "title": "香蕉位置随机化默认值 RANDOMIZE_BANANA",
+      "file": "source/leisaac/leisaac/tasks/smart_factory/smart_factory_env_cfg.py",
+      "type": "regex",
+      "pattern": "LEISAAC_RANDOMIZE_BANANA\",\\s*\"[01]\"",
+      "replace": "LEISAAC_RANDOMIZE_BANANA\", \"0\"",
+      "value": "0（关闭）",
+      "why": "比赛是固定位姿，采集时必须关掉随机化，否则同一模型的数据里香蕉位置各不相同（实测 20 条 20 个位置 → 成功率 0/6）。需要域随机化时用 LEISAAC_RANDOMIZE_BANANA=1 显式打开。",
+      "verify": "连续 reset 两次香蕉位置相同（04 脚本会测）"
+    },
+    {
+      "id": "P17",
+      "title": "遥操主循环：相机面板每步刷新 + 回合边界清键盘缓冲",
+      "file": "scripts/environments/ros2_chassis_teleop.py",
+      "type": "file",
+      "why": "① 相机面板原来被塞在 if step % 30 == 0 里 → 30 Hz 下只有 1 Hz 刷新，看起来'卡成幻灯片'；② 每条 demo 重置时清掉键盘增量，避免上一条的按键残留带进下一条（卡键事故的传播途径）。",
+      "verify": "grep -n 'camera_panel.update()' 与 'teleop_interface.reset()' 该文件"
+    },
+    {
+      "id": "P18",
+      "title": "IK 限位避让开关（默认关）",
+      "file": "source/leisaac/leisaac/devices/action_process.py",
+      "type": "file",
+      "why": "差分 IK 撞到关节限位时误差会分给别的关节，导致末端走歪。这个补丁把它变成环境变量开关（LEISAAC_IK_LIMIT_GAIN，默认 0.0 = 与官方行为一致），排查漂移时可用 0.05 试。",
+      "verify": "grep -n 'IK_LIMIT_GAIN' 该文件"
+    },
+    {
+      "id": "P19",
+      "title": "采集配置 reproduce/collect.env",
+      "file": "reproduce/collect.env",
+      "type": "kv",
+      "values": {
+        "EPISODES": "30",
+        "EPISODE_TIME": "180",
+        "RESET_TIME": "20",
+        "TASK": "LeIsaac-SmartFactory-v0",
+        "TASK_DESC": "把香蕉放进收纳盒",
+        "START_AT": "shelf",
+        "TELEOP_DEVICE": "bi-keyboard",
+        "LIDAR_STOP": "0",
+        "EXTRA_SIM_ARGS": "\"--lock_chassis --enable_cameras --start_x 2.70 --start_y 0.95 --start_yaw 3.1416\"",
+        "BRIDGE_PORT": "5560",
+        "STOP_SIM_AT_END": "1"
+      },
+      "why": "★ 起点必须用 (2.70, 0.95, π)：官方 --start_at shelf 的 (2.85,0.85) 距香蕉 0.505 m，超过臂展 0.389 m，根本够不到；x=2.70/y=0.95 时 0.331 m，留了 3 cm 余量。EPISODE_TIME=180 是上限（一条动作 13~20 s，录完在终端按 → 立刻保存），不要用 600。",
+      "verify": "grep -E '^(EPISODES|EPISODE_TIME|EXTRA_SIM_ARGS)=' reproduce/collect.env",
+      "must_edit_manually": [
+        "DATASET（每条批次自己起名，如 datasets/sf_pick_banana_3_1.hdf5，不要照抄）"
+      ]
+    },
+    {
+      "id": "P20",
+      "title": "数据转换脚本（采集后使用）",
+      "file": "scripts/convert/hdf5_to_lerobot_v3.py",
+      "type": "file",
+      "why": "三个必需修正：① h5py 打开时给 256 MB 块缓存（原默认 1 MB，图像 chunk 解压后 69 MB → 每帧重解压，165 ms/帧；修好后 2.6 ms/帧）；② --trim_idle 裁掉开头/结尾的静默帧（否则模型在起点位置学成'别动'）；③ --smooth_actions N 把'单帧脉冲'摊平（否则 74% 的帧动作是 0，L1 回归的最优解就是恒输出 0 → 机械臂不动）。",
+      "verify": "grep -c 'rdcc_nbytes\\|trim_idle\\|smooth_actions' 该文件 ≥ 3"
+    }
+  ],
+  "runtime_env": [
+    {
+      "name": "LEISAAC_KEY_MAX_HOLD",
+      "default": "90",
+      "when": "卡键看门狗阈值（帧）",
+      "must": false
+    },
+    {
+      "name": "LEISAAC_GRIP_LATCH",
+      "default": "1",
+      "when": "0 = 关闭闭爪锁存，回到官方'按住才夹'行为",
+      "must": false
+    },
+    {
+      "name": "LEISAAC_GRIP_PRELOAD",
+      "default": "0.02",
+      "when": "夹紧力度（rad），也可用 - / = 键实时调",
+      "must": false
+    },
+    {
+      "name": "LEISAAC_GRIP_CLOSE_STEP",
+      "default": "0.05",
+      "when": "夹爪闭合步长",
+      "must": false
+    },
+    {
+      "name": "LEISAAC_GRASP_FRICTION",
+      "default": "1.2",
+      "when": "抓取摩擦，A/B 用；正式采集保持 1.2",
+      "must": true
+    },
+    {
+      "name": "LEISAAC_RANDOMIZE_BANANA",
+      "default": "0",
+      "when": "1 = 打开香蕉位置随机化（比赛采集必须 0）",
+      "must": true
+    },
+    {
+      "name": "LEISAAC_LAYOUT_SEED",
+      "default": "0",
+      "when": "随机化种子（仅随机化打开时有意义）",
+      "must": false
+    },
+    {
+      "name": "LEISAAC_BANANA_YAW",
+      "default": "25",
+      "when": "随机化时香蕉最大偏航角（度）",
+      "must": false
+    },
+    {
+      "name": "LEISAAC_IK_LIMIT_GAIN",
+      "default": "0.0",
+      "when": "IK 限位避让增益，0 = 关；排查漂移时可试 0.05",
+      "must": false
+    }
+  ],
+  "success_criteria": {
+    "action_dim": 16,
+    "banana_xy_tolerance_m": 0.005,
+    "friction": 1.2,
+    "randomization": "off",
+    "note": "四项必须全中，否则采到数据会和队友的数据分布不一致，合并训练会互相打架"
+  }
+}
