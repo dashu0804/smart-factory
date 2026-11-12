@@ -69,6 +69,9 @@ class BiSO101Keyboard(Device):
 
         self.pos_sensitivity = 0.01 * sensitivity
         self.joint_sensitivity = 0.15 * sensitivity
+        # 仅“大臂左右”（shoulder_pan，A/D 键）的额外系数；1.0 = 与原行为完全一致
+        self.pan_sensitivity = self.joint_sensitivity * float(
+            os.environ.get("LEISAAC_PAN_SENSITIVITY", "1.0"))
         self.rot_sensitivity = 0.15 * sensitivity
 
         self._create_key_bindings()
@@ -252,8 +255,8 @@ class BiSO101Keyboard(Device):
         self._ACTION_DELTA_MAPPING = {
             "forward": np.asarray([0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
             "backward": np.asarray([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
-            "left": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]) * self.joint_sensitivity,
-            "right": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]) * self.joint_sensitivity,
+            "left": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]) * self.pan_sensitivity,
+            "right": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]) * self.pan_sensitivity,
             "up": np.asarray([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
             "down": np.asarray([-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
             "rotate_up": np.asarray([0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]) * self.rot_sensitivity,
