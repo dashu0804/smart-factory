@@ -130,6 +130,13 @@ def static_checks(repo: Path) -> None:
 
 # ---------------------------------------------------------------- 运行时检查
 def runtime_checks(repo: Path) -> None:
+    # Isaac Sim 的 omni.* 只有 SimulationApp 启动后才可导入。
+    # python.sh -c 起的是裸 Python，必须先 bootstrap 一个 headless app。
+    import atexit
+    from isaacsim import SimulationApp
+    _app = SimulationApp({"headless": True, "enable_cameras": True})
+    atexit.register(_app.close)
+
     sys.path.insert(0, str(repo / "source" / "leisaac"))
     import gymnasium as gym  # noqa: E402
     import torch  # noqa: E402
