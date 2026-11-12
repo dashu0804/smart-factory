@@ -183,6 +183,14 @@
       "verify": "grep -n 'downscale' source/leisaac/leisaac/utils/camera_view.py"
     },
     {
+      "id": "P14B",
+      "title": "摩擦与随机化开关（结构文件）",
+      "file": "source/leisaac/leisaac/tasks/smart_factory/smart_factory_env_cfg.py",
+      "type": "file",
+      "why": "官方 2026-10-31_01 的该文件没有 GRASP_FRICTION / RANDOMIZE_BANANA 两个环境变量钩子，P15/P16 的锚点在干净平台上因此匹配不到。本项先把整个文件装成带钩子的版本，P15/P16 再按需调值。",
+      "verify": "grep -n 'LEISAAC_GRASP_FRICTION\\|LEISAAC_RANDOMIZE_BANANA' 该文件应有定义"
+    },
+    {
       "id": "P15",
       "title": "抓取摩擦系数 GRASP_FRICTION",
       "file": "source/leisaac/leisaac/tasks/smart_factory/smart_factory_env_cfg.py",
@@ -231,6 +239,7 @@
         "RESET_TIME": "20",
         "TASK": "LeIsaac-SmartFactory-v0",
         "TASK_DESC": "把香蕉放进收纳盒",
+        "DATASET": "datasets/sf_pick_banana_3_0.hdf5",
         "START_AT": "shelf",
         "TELEOP_DEVICE": "bi-keyboard",
         "LIDAR_STOP": "0",

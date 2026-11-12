@@ -96,7 +96,7 @@ REGEX_EXPECT = [
      r"trim_idle", "静默帧裁剪参数"),
     ("S17", "source/leisaac/leisaac/utils/camera_view.py",
      r"downscale", "相机面板降采样"),
-    ("S18", "reproduce/collect.env", r"EPISODE_TIME=120", "EPISODE_TIME=120"),
+    ("S18", "reproduce/collect.env", r"EPISODE_TIME=180", "EPISODE_TIME=180"),
     ("S19", "reproduce/collect.env",
      r'EXTRA_SIM_ARGS="--lock_chassis --enable_cameras --start_x 2\.70 --start_y 0\.95 --start_yaw 3\.1416"',
      "起点 2.70/0.95/π"),
