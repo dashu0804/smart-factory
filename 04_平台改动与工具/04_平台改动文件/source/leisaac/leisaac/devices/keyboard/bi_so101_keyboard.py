@@ -70,6 +70,11 @@ class BiSO101Keyboard(Device):
         self.pos_sensitivity = 0.01 * sensitivity
         self.joint_sensitivity = 0.15 * sensitivity
         self.rot_sensitivity = 0.15 * sensitivity
+        #: A/D 肩部旋转单独缩放。夹爪沿用 joint_sensitivity，不受它影响。
+        #: 想更慢就设成 0.5 / 0.3，无需改代码。
+        self.pan_sensitivity = self.joint_sensitivity * float(
+            os.environ.get("LEISAAC_KEY_PAN_SCALE", "1.0")
+        )
 
         self._create_key_bindings()
 
@@ -252,8 +257,8 @@ class BiSO101Keyboard(Device):
         self._ACTION_DELTA_MAPPING = {
             "forward": np.asarray([0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
             "backward": np.asarray([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
-            "left": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]) * self.joint_sensitivity,
-            "right": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]) * self.joint_sensitivity,
+            "left": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]) * self.pan_sensitivity,
+            "right": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]) * self.pan_sensitivity,
             "up": np.asarray([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
             "down": np.asarray([-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
             "rotate_up": np.asarray([0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]) * self.rot_sensitivity,
