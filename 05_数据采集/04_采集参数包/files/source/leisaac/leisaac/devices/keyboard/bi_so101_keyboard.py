@@ -69,15 +69,13 @@ class BiSO101Keyboard(Device):
 
         self.pos_sensitivity = 0.01 * sensitivity
         self.joint_sensitivity = 0.15 * sensitivity
-        # 仅“大臂左右”（shoulder_pan，A/D 键）的额外系数；1.0 = 与原行为完全一致
+        # 仅“大臂左右”（shoulder_pan，A/D 键）的额外系数；1.0 = 与原行为完全一致。
+        # 正式变量名为 LEISAAC_PAN_SENSITIVITY（采集参数包 P21）；
+        # LEISAAC_KEY_PAN_SCALE 是 2026-11-14 首次采集时使用的旧名，保留兼容。
         self.pan_sensitivity = self.joint_sensitivity * float(
-            os.environ.get("LEISAAC_PAN_SENSITIVITY", "1.0"))
+            os.environ.get("LEISAAC_PAN_SENSITIVITY",
+                           os.environ.get("LEISAAC_KEY_PAN_SCALE", "1.0")))
         self.rot_sensitivity = 0.15 * sensitivity
-        #: A/D 肩部旋转单独缩放。夹爪沿用 joint_sensitivity，不受它影响。
-        #: 想更慢就设成 0.5 / 0.3，无需改代码。
-        self.pan_sensitivity = self.joint_sensitivity * float(
-            os.environ.get("LEISAAC_KEY_PAN_SCALE", "1.0")
-        )
 
         self._create_key_bindings()
 
