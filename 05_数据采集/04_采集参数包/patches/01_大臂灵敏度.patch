@@ -1,0 +1,64 @@
+diff --git a/reproduce/collect.env b/reproduce/collect.env
+index a818676..0e7924b 100644
+--- a/reproduce/collect.env
++++ b/reproduce/collect.env
+@@ -34,6 +34,9 @@ LIDAR_STOP=0                    # 激光前向急停距离（0=关；**别设 0.
+                                 #   开了会把"想往前/往后微调"也挡住。要防穿墙设 0.25~0.3 并自己试）
+ EXTRA_SIM_ARGS="--lock_chassis --enable_cameras --start_x 2.70 --start_y 0.95 --start_yaw 3.1416"               # 作业位微调：x=2.70（距架子 0.23 m）；y=0.95 偏右 10 cm → 右臂到香蕉 0.257 m（y=0.85 时 0.325，臂展上限 0.389）
+ 
++# 仅降低“大臂左右”（shoulder_pan / A·D 键）的灵敏度；1.0 = 原样，0.35 ≈ 3.0°/帧（原 8.6°/帧）
++export LEISAAC_PAN_SENSITIVITY=0.35
++
+ # ── 别动这些（除非你知道在干什么）─────────────────────────────────────────────
+ BRIDGE_PORT=5560                # 桥接端口
+ SIM_LOG=reproduce/out/collect_sim.log   # 仿真的日志
+diff --git a/source/leisaac/leisaac/devices/keyboard/bi_so101_keyboard.py b/source/leisaac/leisaac/devices/keyboard/bi_so101_keyboard.py
+index 54ca147..cde76a3 100644
+--- a/source/leisaac/leisaac/devices/keyboard/bi_so101_keyboard.py
++++ b/source/leisaac/leisaac/devices/keyboard/bi_so101_keyboard.py
+@@ -69,6 +69,9 @@ class BiSO101Keyboard(Device):
+ 
+         self.pos_sensitivity = 0.01 * sensitivity
+         self.joint_sensitivity = 0.15 * sensitivity
++        # 仅“大臂左右”（shoulder_pan，A/D 键）的额外系数；1.0 = 与原行为完全一致
++        self.pan_sensitivity = self.joint_sensitivity * float(
++            os.environ.get("LEISAAC_PAN_SENSITIVITY", "1.0"))
+         self.rot_sensitivity = 0.15 * sensitivity
+ 
+         self._create_key_bindings()
+@@ -252,8 +255,8 @@ class BiSO101Keyboard(Device):
+         self._ACTION_DELTA_MAPPING = {
+             "forward": np.asarray([0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
+             "backward": np.asarray([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
+-            "left": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]) * self.joint_sensitivity,
+-            "right": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]) * self.joint_sensitivity,
++            "left": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]) * self.pan_sensitivity,
++            "right": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]) * self.pan_sensitivity,
+             "up": np.asarray([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
+             "down": np.asarray([-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
+             "rotate_up": np.asarray([0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]) * self.rot_sensitivity,
+diff --git a/source/leisaac/leisaac/devices/keyboard/so101_keyboard.py b/source/leisaac/leisaac/devices/keyboard/so101_keyboard.py
+index 0d00304..78c7768 100644
+--- a/source/leisaac/leisaac/devices/keyboard/so101_keyboard.py
++++ b/source/leisaac/leisaac/devices/keyboard/so101_keyboard.py
+@@ -30,6 +30,9 @@ class SO101Keyboard(Device):
+         # store inputs
+         self.pos_sensitivity = 0.01 * sensitivity
+         self.joint_sensitivity = 0.15 * sensitivity
++        # 仅“大臂左右”（shoulder_pan，A/D 键）的额外系数；1.0 = 与原行为完全一致
++        self.pan_sensitivity = self.joint_sensitivity * float(
++            os.environ.get("LEISAAC_PAN_SENSITIVITY", "1.0"))
+         self.rot_sensitivity = 0.15 * sensitivity
+ 
+         # bindings for keyboard to command
+@@ -117,8 +120,8 @@ class SO101Keyboard(Device):
+         self._ACTION_DELTA_MAPPING = {
+             "forward": np.asarray([0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
+             "backward": np.asarray([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
+-            "left": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]) * self.joint_sensitivity,
+-            "right": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]) * self.joint_sensitivity,
++            "left": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]) * self.pan_sensitivity,
++            "right": np.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]) * self.pan_sensitivity,
+             "up": np.asarray([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
+             "down": np.asarray([-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) * self.pos_sensitivity,
+             "rotate_up": np.asarray([0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0]) * self.rot_sensitivity,

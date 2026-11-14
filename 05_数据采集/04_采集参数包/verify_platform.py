@@ -100,6 +100,12 @@ REGEX_EXPECT = [
     ("S19", "reproduce/collect.env",
      r'EXTRA_SIM_ARGS="--lock_chassis --enable_cameras --start_x 2\.70 --start_y 0\.95 --start_yaw 3\.1416"',
      "起点 2.70/0.95/π"),
+    ("S20", "source/leisaac/leisaac/devices/keyboard/bi_so101_keyboard.py",
+     r"pan_sensitivity", "大臂单独灵敏度系数（双臂键盘）"),
+    ("S21", "source/leisaac/leisaac/devices/keyboard/so101_keyboard.py",
+     r"pan_sensitivity", "大臂单独灵敏度系数（单臂键盘）"),
+    ("S22", "reproduce/collect.env",
+     r"(?:export\s+)?LEISAAC_PAN_SENSITIVITY=0\.35", "大臂灵敏度 = 0.35"),
 ]
 
 
