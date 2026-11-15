@@ -4,7 +4,7 @@ import numpy as np
 from PIL import Image
 
 p = argparse.ArgumentParser()
-p.add_argument("--dir", required=True, help="ep 目录，如 eval_rec/ep1")
+p.add_argument("--dir", required=True, help="ep 目录，如 /home/y7000/eval_rec/ep1")
 p.add_argument("--out", required=True, help="输出文件前缀（不含扩展名）")
 p.add_argument("--fps", type=int, default=30)
 p.add_argument("--gif_fps", type=int, default=15)

@@ -48,7 +48,7 @@ parser.add_argument("--horizon", type=int, default=20, help="每收到一个 chu
 parser.add_argument("--start_x", type=float, default=2.70)
 parser.add_argument("--start_y", type=float, default=0.95)
 parser.add_argument("--start_yaw", type=float, default=math.pi)
-parser.add_argument("--out", type=str, default="eval_act_sf")
+parser.add_argument("--out", type=str, default="/home/y7000/eval_act_sf")
 parser.add_argument("--dump_every", type=int, default=30, help="每 N 步打印一次状态")
 parser.add_argument("--save_frames", action="store_true", help="保存首尾 front 相机帧用于肉眼检查")
 parser.add_argument(
@@ -65,6 +65,23 @@ parser.add_argument(
     help="(K,16) 动作数组；策略接管前先执行这几步，用来打破'起点静止→策略一直判静止'的死锁",
 )
 parser.add_argument("--debug", action="store_true", help="打印每包动作幅度与右臂关节角")
+parser.add_argument(
+    "--park",
+    action="store_true",
+    help="判定成功后，用固定轨迹把右臂复位到示范的收尾位姿（不再靠策略自己退）",
+)
+parser.add_argument(
+    "--park_pose",
+    type=str,
+    default="6.5,10.0,-75.6,91.4,-1.5,93.6",
+    help="复位目标：right_arm 六个关节角（度），顺序 pan,lift,elbow,wflex,wroll,gripper",
+)
+parser.add_argument("--park_steps", type=int, default=45, help="复位用多少控制步走完（30 Hz，45 步=1.5 s）")
+parser.add_argument("--drive_park", action="store_true", default=False,
+                    help="复位后继续把车开到停放区（省掉一次仿真重启）")
+parser.add_argument("--park_goal", type=str, default="3.55,2.55,1.5708",
+                    help="停放区目标 x,y,yaw（世界坐标）")
+parser.add_argument("--drive_max_steps", type=int, default=1600)
 parser.add_argument("--headless", dest="headless_flag", action="store_true", default=False)
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -162,6 +179,86 @@ def object_pose(env, name: str) -> np.ndarray:
     return env.scene[name].data.root_pos_w[0].cpu().numpy().astype(np.float64)
 
 
+RIGHT_ARM_JOINTS = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper"]
+
+
+def park_arm(env, target_deg, steps: int, record_dir: str = "", ep: int = 1, record_offset: int = 0):
+    """绕开策略，直接把右臂关节目标线性拉到 `target_deg`（度），物理照常步进。
+
+    为什么要绕开：策略本身也会"回撤"，但实测只有示范的 1/7 速度（0.14°/帧 vs 2°/帧），
+    700 步跑完还差一大截。这里用固定轨迹，1.5 s 精确到位。
+    """
+    arm = env.scene["right_arm"]
+    ids = arm.find_joints(RIGHT_ARM_JOINTS)[0]
+    cur = arm.data.joint_pos[0, ids].clone()
+    tgt = torch.tensor([math.radians(d) for d in target_deg], device=env.device, dtype=cur.dtype)
+    for k in range(steps):
+        alpha = (k + 1) / float(steps)
+        cmd = cur + (tgt - cur) * alpha
+        arm.set_joint_position_target(cmd.unsqueeze(0), joint_ids=ids)
+        env.scene.write_data_to_sim()
+        env.sim.step(render=False)
+        env.scene.update(dt=env.step_dt)
+        if record_dir:
+            rec = os.path.join(record_dir, f"ep{ep}")
+            os.makedirs(rec, exist_ok=True)
+            for cam in ("front", "right_wrist", "left_wrist"):
+                try:
+                    img = env.scene.sensors[cam].data.output["rgb"][0].cpu().numpy().astype(np.uint8)
+                    Image.fromarray(img).save(os.path.join(rec, f"{cam}_{record_offset + k:05d}.png"))
+                except Exception:
+                    break
+    final = arm.data.joint_pos[0, ids].cpu().numpy()
+    err = np.abs(np.degrees(final) - np.asarray(target_deg, dtype=np.float64))
+    print(
+        f"[park] 复位完成 关节(deg)={np.round(np.degrees(final), 1).tolist()} "
+        f"最大误差={err.max():.1f}°",
+        flush=True,
+    )
+    return final
+
+
+def drive_to_pose(env, chassis, goal, max_steps: int = 1600, tol_m: float = 0.012,
+                  tol_deg: float = 0.35, record_dir: str = "", ep: int = 1,
+                  record_offset: int = 0):
+    """用底盘闭环把车开到 (x, y, yaw)：速度上限 0.12 m/s，接近目标自动降速。
+
+    与 ROS 侧的 align_to_pose.py 同一套算法，只是直接调 ChassisController。
+    """
+    gx, gy, gyaw = float(goal[0]), float(goal[1]), float(goal[2])
+    for k in range(int(max_steps)):
+        x, y, yaw = chassis.pose
+        dx, dy = gx - x, gy - y
+        dist = math.hypot(dx, dy)
+        eyaw = math.atan2(math.sin(gyaw - yaw), math.cos(gyaw - yaw))
+        if dist < tol_m and abs(math.degrees(eyaw)) < tol_deg:
+            break
+        cap = 0.12
+        if dist < 0.08:
+            cap = 0.045
+        elif dist < 0.20:
+            cap = 0.09
+        vx_b = max(-cap, min(cap, 3.0 * (dx * math.cos(yaw) + dy * math.sin(yaw))))
+        vy_b = max(-cap, min(cap, 3.0 * (-dx * math.sin(yaw) + dy * math.cos(yaw))))
+        wz = max(-0.8, min(0.8, 1.5 * eyaw))
+        chassis.step(float(vx_b), float(vy_b), float(wz), env.step_dt)
+        obs_k, _, _, _, _ = env.step(torch.zeros(1, 16, device=env.device))
+        if record_dir and k % 3 == 0:
+            images, _ = obs_to_request(obs_k["policy"])
+            _rec = os.path.join(record_dir, f"ep{ep}")
+            os.makedirs(_rec, exist_ok=True)
+            for cam, im in images.items():
+                Image.fromarray(im).save(
+                    os.path.join(_rec, f"{cam}_{record_offset + k:05d}.png"))
+    x, y, yaw = chassis.pose
+    d = math.hypot(gx - x, gy - y)
+    e = math.degrees(abs(math.atan2(math.sin(gyaw - yaw), math.cos(gyaw - yaw))))
+    ok = bool(d <= tol_m and e <= tol_deg)
+    print(f"[drive] 停放区 ({gx:.2f}, {gy:.2f}) → 实际 ({x:.4f}, {y:.4f}, {math.degrees(yaw):.2f}°) "
+          f"残差 {d*1000:.1f} mm / {e:.2f}°  {'PASS' if ok else 'FAIL'}", flush=True)
+    return ok
+
+
 def main() -> int:
     env_cfg = parse_env_cfg(args_cli.task, device="cuda:0", num_envs=1)
     env_cfg.use_teleop_device("bi-keyboard")  # ← 16 维 IK 动作，必须和训练数据一致
@@ -207,6 +304,8 @@ def main() -> int:
         chunk = None
         traj = []
         best_z = -1e9
+        parked = False
+        park_cnt = 0
         for step in range(args_cli.max_steps):
             if step % args_cli.horizon == 0:
                 images, state = obs_to_request(obs["policy"])
@@ -265,6 +364,43 @@ def main() -> int:
             banana = object_pose(env, "banana")
             traj.append(banana.copy())
             best_z = max(best_z, float(banana[2]))
+
+            # 判定"已放进盒内"→ 用固定轨迹复位（不再等策略自己慢慢退）
+            if args_cli.park and (not parked) and step > 0:
+                _d = float(np.linalg.norm(banana[:2] - crate0[:2]))
+                # 必须"已经落进盒底"才算成功：高度在盒沿以下（搬运途中经过盒子上方不算），
+                # 且连续 5 步都满足，避免抖动误触发
+                # 判成功要更严：横向在盒内 + 高度低于盒沿 + 香蕉基本静止（说明已脱手落稳）
+                try:
+                    _bv = float(np.linalg.norm(env.scene["banana"].data.root_lin_vel_w[0, :3].cpu().numpy()))
+                except Exception:
+                    _bv = 0.0
+                _low = crate0[2] - 0.12 < banana[2] < crate0[2] - 0.02
+                _still = _bv < 0.10
+                _in_box = bool(_d < 0.11 and _low and _still)
+                park_cnt = park_cnt + 1 if _in_box else 0
+                if park_cnt >= 5:
+                    parked = True
+                    target = [float(v) for v in args_cli.park_pose.split(",")]
+                    assert len(target) == 6, "--park_pose 需要 6 个数（度）"
+                    print(f"[park] step {step} 判定成功，开始复位到 {target}", flush=True)
+                    park_arm(
+                        env,
+                        target,
+                        args_cli.park_steps,
+                        record_dir=args_cli.record_dir,
+                        ep=ep,
+                        record_offset=step + 1,
+                    )
+                    if args_cli.drive_park:
+                        goal = [float(v) for v in args_cli.park_goal.split(",")]
+                        assert len(goal) == 3, "--park_goal 需要 3 个数 x,y,yaw"
+                        drive_to_pose(
+                            env, chassis, goal, args_cli.drive_max_steps,
+                            record_dir=args_cli.record_dir, ep=ep,
+                            record_offset=step + 1 + args_cli.park_steps,
+                        )
+                    break
             if args_cli.dump_every and step % args_cli.dump_every == 0:
                 d = np.linalg.norm(banana[:2] - crate0[:2])
                 print(
