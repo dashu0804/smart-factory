@@ -82,6 +82,12 @@ parser.add_argument("--drive_park", action="store_true", default=False,
 parser.add_argument("--park_goal", type=str, default="3.55,2.55,1.5708",
                     help="停放区目标 x,y,yaw（世界坐标）")
 parser.add_argument("--drive_max_steps", type=int, default=1600)
+parser.add_argument("--drive_waypoints", type=str, default="",
+                    help="折线航点，分号分隔的 x,y,yaw；给出后按航点逐段行驶（避免直线穿过货架）")
+parser.add_argument("--drive_first", action="store_true", default=False,
+                    help="先让车从出生点自己开到作业位（start_x/y/yaw），全过程录帧，再开始抓取")
+parser.add_argument("--spawn", type=str, default="0.45,2.55,0.0",
+                    help="--drive_first 的出生点 x,y,yaw（世界坐标）")
 parser.add_argument("--headless", dest="headless_flag", action="store_true", default=False)
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
@@ -218,12 +224,13 @@ def park_arm(env, target_deg, steps: int, record_dir: str = "", ep: int = 1, rec
     return final
 
 
-def drive_to_pose(env, chassis, goal, max_steps: int = 1600, tol_m: float = 0.012,
-                  tol_deg: float = 0.35, record_dir: str = "", ep: int = 1,
+def drive_to_pose(env, chassis, goal, max_steps: int = 1600, tol_m: float = 0.004,
+                  tol_deg: float = 0.05, record_dir: str = "", ep: int = 1,
                   record_offset: int = 0):
-    """用底盘闭环把车开到 (x, y, yaw)：速度上限 0.12 m/s，接近目标自动降速。
+    """用底盘闭环把车开到 (x, y, yaw)：两段式（粗调 0.12 m/s → 精调 0.015 m/s）。
 
     与 ROS 侧的 align_to_pose.py 同一套算法，只是直接调 ChassisController。
+    末段必须压到毫米级——策略模型对停车误差很敏感（1 cm 就可能抓空）。
     """
     gx, gy, gyaw = float(goal[0]), float(goal[1]), float(goal[2])
     for k in range(int(max_steps)):
@@ -233,13 +240,17 @@ def drive_to_pose(env, chassis, goal, max_steps: int = 1600, tol_m: float = 0.01
         eyaw = math.atan2(math.sin(gyaw - yaw), math.cos(gyaw - yaw))
         if dist < tol_m and abs(math.degrees(eyaw)) < tol_deg:
             break
-        cap = 0.12
-        if dist < 0.08:
-            cap = 0.045
+        # 分段限速：远处快、近处很慢，避免冲过头
+        if dist < 0.03:
+            cap, gain = 0.012, 5.0
+        elif dist < 0.08:
+            cap, gain = 0.030, 4.0
         elif dist < 0.20:
-            cap = 0.09
-        vx_b = max(-cap, min(cap, 3.0 * (dx * math.cos(yaw) + dy * math.sin(yaw))))
-        vy_b = max(-cap, min(cap, 3.0 * (-dx * math.sin(yaw) + dy * math.cos(yaw))))
+            cap, gain = 0.080, 3.0
+        else:
+            cap, gain = 0.150, 2.5
+        vx_b = max(-cap, min(cap, gain * (dx * math.cos(yaw) + dy * math.sin(yaw))))
+        vy_b = max(-cap, min(cap, gain * (-dx * math.sin(yaw) + dy * math.cos(yaw))))
         wz = max(-0.8, min(0.8, 1.5 * eyaw))
         chassis.step(float(vx_b), float(vy_b), float(wz), env.step_dt)
         obs_k, _, _, _, _ = env.step(torch.zeros(1, 16, device=env.device))
@@ -254,9 +265,29 @@ def drive_to_pose(env, chassis, goal, max_steps: int = 1600, tol_m: float = 0.01
     d = math.hypot(gx - x, gy - y)
     e = math.degrees(abs(math.atan2(math.sin(gyaw - yaw), math.cos(gyaw - yaw))))
     ok = bool(d <= tol_m and e <= tol_deg)
-    print(f"[drive] 停放区 ({gx:.2f}, {gy:.2f}) → 实际 ({x:.4f}, {y:.4f}, {math.degrees(yaw):.2f}°) "
-          f"残差 {d*1000:.1f} mm / {e:.2f}°  {'PASS' if ok else 'FAIL'}", flush=True)
-    return ok
+    print(f"[drive] 目标 ({gx:.3f}, {gy:.3f}, {math.degrees(gyaw):.1f}°) → 实际 "
+          f"({x:.4f}, {y:.4f}, {math.degrees(yaw):.3f}°) "
+          f"残差 {d*1000:.2f} mm / {e:.3f}°  {'PASS' if ok else 'FAIL'}", flush=True)
+    return ok, k
+
+
+def drive_path(env, chassis, points, max_steps_per_leg: int = 1600,
+               record_dir: str = "", ep: int = 1, record_offset: int = 0):
+    """沿航点折线行驶：points = [(x,y,yaw), ...]（第一点是当前位置的目标）。
+
+    直线直达会从货架中间穿过去（车是运动学闭环、不做避障规划），所以必须给折线航点：
+    先沿走廊开到与柜子齐平的 x，再右转贴到柜子前面，再右转正对柜子，最后微调。
+    """
+    used = 0
+    all_ok = True
+    for i, pt in enumerate(points, start=1):
+        ok, steps = drive_to_pose(env, chassis, pt, max_steps_per_leg,
+                                  record_dir=record_dir, ep=ep,
+                                  record_offset=record_offset + used)
+        print(f"[drive] 第 {i}/{len(points)} 段航点完成（{steps} 步）", flush=True)
+        used += steps
+        all_ok = all_ok and ok
+    return all_ok, used
 
 
 def main() -> int:
@@ -280,9 +311,49 @@ def main() -> int:
     os.makedirs(args_cli.out, exist_ok=True)
     results = []
 
-    for ep in range(1, args_cli.episodes + 1):
+    # ── 可选的"第一段"：从出生点自己开到作业位，全过程录帧 ──────────────
+    rec_base = 0
+    if args_cli.drive_first:
+        spawn = [float(v) for v in args_cli.spawn.split(",")]
+        assert len(spawn) == 3, "--spawn 需要 3 个数 x,y,yaw"
+        goal = [args_cli.start_x, args_cli.start_y, args_cli.start_yaw]
         obs, _ = env.reset()
-        chassis.set_pose(args_cli.start_x, args_cli.start_y, args_cli.start_yaw)
+        chassis.set_pose(spawn[0], spawn[1], spawn[2])
+        obs, _, _, _, _ = env.step(torch.zeros(1, 16, device=env.device))
+        print(f"[eval] 出生点 {spawn} → 开车到作业位 {goal}", flush=True)
+        if args_cli.drive_waypoints.strip():
+            pts = []
+            for seg in args_cli.drive_waypoints.split(";"):
+                seg = seg.strip()
+                if not seg:
+                    continue
+                v = [float(t) for t in seg.split(",")]
+                assert len(v) == 3, f"航点格式应为 x,y,yaw：{seg}"
+                pts.append(v)
+            print(f"[eval] 折线航点 {len(pts)} 个：{pts}", flush=True)
+            drive_path(env, chassis, pts, args_cli.drive_max_steps,
+                       record_dir=args_cli.record_dir, ep=1, record_offset=0)
+        else:
+            drive_to_pose(env, chassis, goal, args_cli.drive_max_steps,
+                          record_dir=args_cli.record_dir, ep=1, record_offset=0)
+        x, y, yaw = chassis.pose
+        print(f"[eval] 实测落点 x={x:.6f} y={y:.6f} yaw={math.degrees(yaw) if abs(yaw) <= math.pi else yaw:.6f}",
+              flush=True)
+        args_cli.start_x, args_cli.start_y, args_cli.start_yaw = float(x), float(y), float(yaw)
+        rec_base = int(args_cli.drive_max_steps)  # 抓取帧接着编号，避免覆盖开车帧
+        # 关键：速度闭环开车后，相机/传感器世界位姿没有跟着刷新（观测会变成歪的），
+        # 必须 env.reset() + set_pose(实测位姿) 重新对齐一次——与常规评测路径完全一致。
+        obs, _ = env.reset()
+        chassis.set_pose(float(x), float(y), float(yaw))
+        obs, _, _, _, _ = env.step(torch.zeros(1, 16, device=env.device))  # 刷新观测
+        kept_obs = obs
+
+    for ep in range(1, args_cli.episodes + 1):
+        if args_cli.drive_first and ep == 1:
+            obs = kept_obs  # 保留第一段开过来的结果，不再复位移位
+        else:
+            obs, _ = env.reset()
+            chassis.set_pose(args_cli.start_x, args_cli.start_y, args_cli.start_yaw)
         # 摆好底盘后走一个零动作步，让观测刷新（零增量 = 保持当前位姿）
         obs, _, _, _, _ = env.step(torch.zeros(1, 16, device=env.device))
 
@@ -358,7 +429,7 @@ def main() -> int:
                     if isinstance(_img, torch.Tensor):
                         _img = _img[0].cpu().numpy()
                     Image.fromarray(np.asarray(_img, dtype=np.uint8)).save(
-                        os.path.join(_rec, f"{cam}_{step:05d}.png")
+                        os.path.join(_rec, f"{cam}_{rec_base + step:05d}.png")
                     )
 
             banana = object_pose(env, "banana")
@@ -375,7 +446,7 @@ def main() -> int:
                     _bv = float(np.linalg.norm(env.scene["banana"].data.root_lin_vel_w[0, :3].cpu().numpy()))
                 except Exception:
                     _bv = 0.0
-                _low = crate0[2] - 0.12 < banana[2] < crate0[2] - 0.02
+                _low = crate0[2] - 0.12 < banana[2] < crate0[2] + 0.04  # 盒内落底 ≈ 盒心 z（+0.01）
                 _still = _bv < 0.10
                 _in_box = bool(_d < 0.11 and _low and _still)
                 park_cnt = park_cnt + 1 if _in_box else 0
@@ -390,7 +461,7 @@ def main() -> int:
                         args_cli.park_steps,
                         record_dir=args_cli.record_dir,
                         ep=ep,
-                        record_offset=step + 1,
+                        record_offset=rec_base + step + 1,
                     )
                     if args_cli.drive_park:
                         goal = [float(v) for v in args_cli.park_goal.split(",")]
@@ -398,7 +469,7 @@ def main() -> int:
                         drive_to_pose(
                             env, chassis, goal, args_cli.drive_max_steps,
                             record_dir=args_cli.record_dir, ep=ep,
-                            record_offset=step + 1 + args_cli.park_steps,
+                            record_offset=rec_base + step + 1 + args_cli.park_steps,
                         )
                     break
             if args_cli.dump_every and step % args_cli.dump_every == 0:

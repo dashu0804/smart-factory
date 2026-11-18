@@ -30,11 +30,23 @@ h, w = panels[0].shape[:2]
 if a.scale != 1.0:
     w, h = int(w * a.scale), int(h * a.scale)
     panels = [cv2.resize(p_, (w, h), interpolation=cv2.INTER_AREA) for p_ in panels]
-vw = cv2.VideoWriter(a.out + ".mp4", cv2.VideoWriter_fourcc(*"mp4v"), a.fps, (w, h))
+# 必须写 H.264/yuv420p：cv2 的 "mp4v"(MPEG-4 Part2) 在 Windows 播放器/浏览器/微信里打不开
+import av as _av
+
+_vc = _av.open(a.out + ".mp4", mode="w", format="mp4")
+_vs = _vc.add_stream("libx264", rate=int(a.fps))
+_vs.width, _vs.height = w, h
+_vs.pix_fmt = "yuv420p"
+_vs.options = {"crf": "23", "preset": "medium", "movflags": "+faststart"}
 for p_ in panels:
-    vw.write(cv2.cvtColor(p_, cv2.COLOR_RGB2BGR))
-vw.release()
-print(f"[video] mp4 → {a.out}.mp4 ({os.path.getsize(a.out + '.mp4') / 1e6:.1f} MB)")
+    _f = _av.VideoFrame.from_ndarray(np.ascontiguousarray(p_), format="rgb24")
+    _f = _f.reformat(format="yuv420p")
+    for _pk in _vs.encode(_f):
+        _vc.mux(_pk)
+for _pk in _vs.encode():
+    _vc.mux(_pk)
+_vc.close()
+print(f"[video] mp4 → {a.out}.mp4 ({os.path.getsize(a.out + '.mp4') / 1e6:.1f} MB, H.264/yuv420p)")
 
 # gif（降采样+降帧率，方便直接预览）
 step = max(1, round(a.fps / a.gif_fps))
