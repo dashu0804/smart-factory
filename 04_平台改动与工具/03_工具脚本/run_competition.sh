@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# 比赛流程演示（两段式）：
-#   ① 开车：ROS 侧读 /odom 闭环对齐到作业位（align_to_pose.py，实测 ~1 mm）
-#   ② 抓取：评测脚本接力（策略 + 自动收臂，实测 90%）
+# 比赛流程演示（两段式，兜底路径）：
+#   ① 开车：ROS 侧读 /odom 闭环对齐到作业位（align_to_pose.py，实测 3.7~4.0 mm）
+#   ② 抓取：评测脚本接力（策略 3.7 + 自动收臂，实测 40/40）
+# 首选路径是单会话版 tools/run_nav_grasp.sh（5 段折线航点，不重启仿真、全程录帧）。
 # 用法：bash tools/run_competition.sh [回合数]
 set +u   # ROS 的 setup.bash 里有未定义变量，set -u 会让 source 直接退出
 cd "$(dirname "$0")/.." || exit 1
 ROOT="$PWD"
 EP="${1:-1}"
-CKPT="${CKPT:-outputs/train/sf_banana_act_3.6/checkpoints/020000/pretrained_model}"
+CKPT="${CKPT:-outputs/train/sf_banana_act_3.7/checkpoints/030000/pretrained_model}"
 OUT="$ROOT/eval_competition"
 REC="$OUT/rec"
 LOG="$ROOT/logs/competition_$(date +%H%M%S).log"
