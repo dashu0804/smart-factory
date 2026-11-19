@@ -63,8 +63,8 @@ def run(args, root, env):
         chains.append(frames)
     underbar_targets = {}
     if args.strategy == 'underbar':
-        # Preserve the historically lifted contact pose relative to the box.
-        # Re-solve against measured mounts, so the old x=2.64 docking point is unnecessary.
+        # Legacy hypothesis from historical commanded angles, NOT a measured contact.
+        # Retained only to reproduce the failed geometric candidate.
         historical_box = np.array([2.285,.85,.66])
         for i,side in enumerate(sides):
             q = np.array([6.,60.,-20.,-65.,90. if side=='L' else -90.])
@@ -111,6 +111,11 @@ def run(args, root, env):
     report_path = args.log_dir / f'rim_{stamp}_diagnosis.json'
     report = {'mode': args.mode, 'strategy': args.strategy,
               'start_chassis': list(ch.pose), 'settling': [], 'stages': []}
+    report['schema_version'] = 2
+    report['requested_grasp_friction'] = getattr(args,'grasp_friction',2.)
+    report['target_source'] = ('legacy_commanded_joint_angles_unvalidated_contact'
+                               if args.strategy=='underbar' else 'rim_waypoints')
+    report['tracking_hold'] = []
     def save_report():
         report_path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding='utf-8')
     for k in range(math.ceil(args.settle_seconds/dt)):
@@ -139,6 +144,15 @@ def run(args, root, env):
     report['joint_limits_deg'] = limits.tolist()
     report['initial_frame_error_mm'] = ((predicted-refs())*1000).tolist()
     report['arm_assets'] = [str(a.cfg.spawn.usd_path) for a in arms]
+    base_clearance = None
+    if 'body_collider' in env.scene.keys():
+        collider = env.scene['body_collider']
+        half = np.array(collider.cfg.spawn.size) / 2
+        rotation = xyz_rotation(read_first(collider.data.root_quat_w))
+        west = read_first(collider.data.root_pos_w)[0] - np.abs(rotation[0]) @ half
+        base_clearance = float(west - getattr(args,'rack_front_x',2.47))
+    report['base_front_clearance_m'] = base_clearance
+    report['rack_front_x_assumed_m'] = getattr(args,'rack_front_x',2.47)
     save_report()
     if np.max(np.linalg.norm(predicted-refs(),axis=1))>.003:
         raise RuntimeError('USD chain and measured gripper frame differ by more than 3 mm; verify asset, joint order and XYZW.')
@@ -147,7 +161,7 @@ def run(args, root, env):
     def tick(goal,jaws,mode,velocity=0.):
         nonlocal nominal,bias,clock
         measured=actual()
-        # Bounded gravity compensation. Stop on scene drift; never integrate the jaw contact error.
+        # Bounded integral tracking compensation. Its cause may include gravity or contact.
         nominal[:,:5]=goal
         nominal[:,5]=jaws
         bias=np.clip(bias+np.clip(goal-measured[:,:5],-4,4)*dt*1.8,-6,6)
@@ -196,9 +210,9 @@ def run(args, root, env):
         elif row['stage']=='lift':
             target[2] += .020*u
         return target,relative @ orientation
-    def diagnose(row,goal,target):
+    def diagnose(row,goal,target,store_entry=True):
         measured, observed_refs = actual(), refs()
-        entry = {'stage': row['stage'], 'u': float(row['u']), 'arms': {}}
+        entry = {'stage': row['stage'], 'u': float(row['u']), 'sim_s': clock*dt, 'arms': {}}
         for i,side in enumerate(sides):
             _, orientation = target_for(row,side)
             data = describe_pose(chains[i],mounts()[i],goal[i],measured[i,:5],
@@ -207,13 +221,19 @@ def run(args, root, env):
             data['frame_error_mm'] = ((observed_refs[i]-data['predicted_actual_xyz'])*1000).tolist()
             data['bias_deg'] = bias[i].tolist()
             data['command_deg'] = np.clip(goal[i]+bias[i],low[i,:5],high[i,:5]).tolist()
-            for field in ('applied_torque','computed_torque'):
+            data['command_minus_measured_deg'] = (np.array(data['command_deg'])-measured[i,:5]).tolist()
+            data['bias_at_limit'] = (np.abs(bias[i])>=5.999).tolist()
+            data['radial_error_mm'] = float((observed_refs[i]-target[i]) @ xyz_rotation(qu)[:,0]
+                                             * (-1 if side=='L' else 1) * 1000)
+            for field in ('applied_torque','computed_torque','joint_effort_limits','joint_stiffness',
+                          'joint_damping','joint_vel'):
                 values = getattr(arms[i].data,field,None)
                 if values is not None:
                     data[field] = read_first(values)[indices[i]].tolist()
             entry['arms'][side] = data
-        report['stages'].append(entry)
-        save_report()
+        if store_entry:
+            report['stages'].append(entry)
+            save_report()
         return entry
     if args.mode == 'diagnose':
         endpoints = [r for r in pick if r['stage'].startswith('pick') and float(r['u'])==1]
@@ -223,7 +243,8 @@ def run(args, root, env):
             print(row['stage'], {s: data['arms'][s]['ik_error_mm'] for s in sides},flush=True)
         if args.dock_search:
             report['dock_candidates'] = rank_docks(chains,mount_poses,b0,xyz_rotation(qu),
-                                                   endpoints,low,high,target_for)
+                                                   endpoints,low,high,target_for,
+                                                   observed,base_clearance)
             save_report()
             print('DOCK_CANDIDATES_ONLY: IK ranking, collision and contact remain to be checked.',flush=True)
         print('DIAGNOSIS_ONLY: target reachability evaluated; no approach or lifting commanded.',flush=True)
@@ -249,7 +270,13 @@ def run(args, root, env):
                 raise RuntimeError(f'{phase}: IK residual exceeds 3 mm; inspect model before moving.')
             ramp(goal,np.array([24.,24.]),2.5 if i==0 else .18,'approach')
             if float(row['u'])==1.:
-                for _ in range(math.ceil(.8/dt)):tick(goal,[24.,24.],'approach')
+                hold_steps = math.ceil(getattr(args,'tracking_hold_seconds',.8)/dt)
+                for hold_step in range(hold_steps):
+                    tick(goal,[24.,24.],'approach')
+                    if hold_step % max(1,round(.1/dt))==0 or hold_step==hold_steps-1:
+                        sample = diagnose(row,goal,target,store_entry=False)
+                        report['tracking_hold'].append(sample)
+                        save_report()
                 err=refs()-target
                 diagnose(row,goal,target)
                 print(phase,'gripper error mm',np.round(err*1000,1).tolist(),flush=True)
@@ -311,9 +338,18 @@ def main():
     p.add_argument('--start-yaw',type=float,default=180.)
     p.add_argument('--settle-seconds',type=float,default=5.)
     p.add_argument('--dock-search',action='store_true',help='In diagnose mode rank nine nearby positions without moving there.')
+    p.add_argument('--tracking-hold-seconds',type=float,default=.8,
+                   help='Fixed-target observation duration per stage, .8 to 3 seconds.')
+    p.add_argument('--grasp-friction',type=float,default=2.,
+                   help='Confirmed platform friction; explicit override required to change it.')
+    p.add_argument('--rack-front-x',type=float,default=2.47,
+                   help='Pickup rack east face for a partial chassis clearance screen.')
     args=p.parse_args();root=args.root.resolve()
     if args.strategy=='underbar' and args.mode!='diagnose':
         p.error('Underbar transfer currently supports diagnose only; its new approach has no collision validation.')
+    if not (.8<=args.tracking_hold_seconds<=3 and 0<=args.grasp_friction<=5
+            and np.isfinite(args.rack_front_x)):
+        p.error('Use a finite .8..3 second tracking hold, friction 0..5, and a finite rack front.')
     if not np.isfinite([args.start_x,args.start_y,args.start_yaw,args.settle_seconds]).all():
         p.error('Pose and settling duration must be finite.')
     if args.settle_seconds<1 or args.settle_seconds>15:
@@ -321,7 +357,7 @@ def main():
     if not (2.70<=args.start_x<=2.75 and .81<=args.start_y<=.89 and 178<=args.start_yaw<=182):
         p.error('Probe docking neighborhood is x=2.70..2.75, y=0.81..0.89, yaw=178..182.')
     os.environ['LEISAAC_CRATE_LOADED']='1'
-    os.environ['LEISAAC_GRASP_FRICTION']='3.0'
+    os.environ['LEISAAC_GRASP_FRICTION']=str(args.grasp_friction)
     os.environ['LEISAAC_RANDOMIZE_BANANA']='0'
     sys.path.insert(0,str(root/'source/leisaac'))
     from isaaclab.app import AppLauncher

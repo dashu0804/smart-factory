@@ -9,7 +9,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 import numpy as np
-from crate_feedback import box_target, mounted_fk, solve_pose, describe_pose
+from crate_feedback import box_target, mounted_fk, solve_pose, describe_pose, summarize_report
 from crate_transport_model import evaluate
 from geometry_replay import PAD, move, rz
 
@@ -55,7 +55,7 @@ class FeedbackTests(unittest.TestCase):
         np.testing.assert_allclose(data['joint_error_deg'],np.ones(5))
 
     def test_reaction_balance_and_uncertainty(self):
-        result=evaluate()
+        result=evaluate(position_error=.004,yaw_error_deg=2.17)
         self.assertAlmostEqual(sum(result['static_end_reactions_N'].values()),.72*9.81)
         self.assertGreater(result['yaw_point_displacement_mm'],5.8)
         self.assertLess(result['rim_margin_after_uncertainty_mm']['right'],0)
@@ -74,6 +74,49 @@ class FeedbackTests(unittest.TestCase):
         for kwargs in ({'mass':-1},{'grip_mu':float('nan')},{'position_error':-.1}):
             with self.assertRaises(ValueError):
                 evaluate(**kwargs)
+
+    def test_unknown_residual_is_not_total_yaw(self):
+        result=evaluate(grip_mu=2.)
+        self.assertIsNone(result['worst_position_bound_mm'])
+        self.assertIsNone(result['rim_margin_after_uncertainty_mm'])
+        corrected=evaluate(position_error=0.,yaw_error_deg=0.)
+        self.assertEqual(corrected['yaw_point_displacement_mm'],0.)
+        self.assertEqual(corrected['rim_margin_after_uncertainty_mm']['left'],.4)
+
+    def test_existing_report_vector_attribution_and_unknown_radial(self):
+        arm={'observed_error_mm':[3.,4.,0.],'frame_error_mm':[1.,0.,0.],
+             'ik_error_mm':[0.,1.,0.],'command_deg':[6.,0.],
+             'measured_deg':[2.,1.],'bias_deg':[6.,0.]}
+        report={'mode':'approach','strategy':'rim',
+                'stages':[{'stage':'pick2','arms':{'R':arm}}]}
+        row=summarize_report(report)['stages'][0]
+        self.assertEqual(row['execution_vector_mm'],[2.,3.,0.])
+        self.assertAlmostEqual(row['execution_mm'],np.sqrt(13.))
+        self.assertIsNone(row['radial_error_mm'])
+        self.assertEqual(row['command_minus_measured_deg'],[4.,-1.])
+        self.assertEqual(row['bias_at_limit'],[True,False])
+        arm['frame_error_mm'][0]=float('nan')
+        with self.assertRaises(ValueError):
+            summarize_report(report)
+
+    def test_confirmed_friction_default(self):
+        result=evaluate()
+        self.assertEqual(result['assumptions']['effective_grip_mu'],2.)
+        self.assertAlmostEqual(result['normal_required_per_end_N'],
+                               evaluate(grip_mu=1.)['normal_required_per_end_N']/2.)
+
+    def test_tracking_vector_decomposition_and_reach_bound(self):
+        frames=[np.eye(4) for _ in range(5)]
+        frames[0][:3,3]=[.1,0,0]
+        mount=np.eye(4)
+        goal=np.zeros(5);measured=np.array([2.,0,0,0,0])
+        target=np.array([.1,.002,-.098])
+        data=describe_pose(frames,mount,goal,measured,target,np.eye(3),np.full(5,-90),np.full(5,90))
+        observed=np.array(data['predicted_actual_xyz'])+[.0001,0,0]
+        frame_error=(observed-data['predicted_actual_xyz'])*1000
+        parts=frame_error+data['tracking_displacement_mm']+np.array(data['ik_error_mm'])
+        np.testing.assert_allclose(parts,(observed-target)*1000,atol=1e-10)
+        self.assertAlmostEqual(data['geometric_reach_upper_bound_mm'],198.)
 
     def test_diagnostic_entry_with_measured_yaw_and_both_strategies(self):
         import crate_rim_probe as probe
@@ -132,7 +175,45 @@ class FeedbackTests(unittest.TestCase):
                     self.assertAlmostEqual(data['initial']['yaw_deg'],92.17)
                     self.assertGreaterEqual(len(data['stages']),2)
                     self.assertEqual(data['strategy'],strategy)
+                    self.assertEqual(data['requested_grasp_friction'],2.)
                     self.assertEqual(len(data['dock_candidates']),9)
+                    self.assertTrue(any(c['world_dx_m']<0 for c in data['dock_candidates']))
+                    self.assertTrue(any(c['world_dx_m']>0 for c in data['dock_candidates']))
+
+
+class ContactSolverTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import scipy
+        except ImportError:
+            raise unittest.SkipTest('Optional scipy dependency is required for contact LP checks.')
+
+    def test_two_supports_centered_and_off_axis(self):
+        from crate_contact_solver import solve_contacts
+        centered=solve_contacts('point_support',0.,1.,[0,0,.04])
+        self.assertTrue(centered['within_capacity'])
+        self.assertAlmostEqual(centered['peak_normal_N'],.72*9.81/2)
+        offset=solve_contacts('point_support',0.,1.,[.004,0,.04])
+        self.assertFalse(offset['equilibrium_feasible'])
+
+    def test_pinch_force_scale_and_capacity(self):
+        from crate_contact_solver import solve_contacts
+        a=solve_contacts('pinch_patch',.01,.5,[0,0,.04])
+        b=solve_contacts('pinch_patch',.01,1.,[0,0,.04])
+        self.assertAlmostEqual(a['peak_normal_N'],2*b['peak_normal_N'])
+        self.assertAlmostEqual(b['peak_normal_N'],.72*9.81/2)
+        low=solve_contacts('pinch_patch',.01,1.,[0,0,.04],normal_cap=1.)
+        self.assertTrue(low['equilibrium_feasible'])
+        self.assertFalse(low['within_capacity'])
+
+    def test_finite_patch_reduces_required_squeeze(self):
+        from crate_contact_solver import solve_contacts
+        small=solve_contacts('pinch_patch',.001,1.,[.02,0,.04])
+        large=solve_contacts('pinch_patch',.02,1.,[.02,0,.04])
+        self.assertGreater(small['peak_normal_N'],large['peak_normal_N'])
+        supported=solve_contacts('supported_pinch',.01,1.,[0,0,.04])
+        self.assertAlmostEqual(supported['peak_normal_N'],0.)
 
 
 if __name__=='__main__':
