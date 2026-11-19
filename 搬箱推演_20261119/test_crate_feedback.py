@@ -9,7 +9,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 import numpy as np
-from crate_feedback import box_target, mounted_fk, solve_pose, describe_pose, summarize_report
+from crate_feedback import box_target, mounted_fk, solve_pose, describe_pose, summarize_report, tracking_bias_update
 from crate_transport_model import evaluate
 from geometry_replay import PAD, move, rz
 
@@ -61,6 +61,18 @@ class FeedbackTests(unittest.TestCase):
         self.assertLess(result['rim_margin_after_uncertainty_mm']['right'],0)
         self.assertIsNone(result['moment_capacity_sufficient'])
 
+    def test_normal_only_solver_leaves_tool_tangent_free(self):
+        frames=[np.eye(4) for _ in range(5)];mount=np.eye(4)
+        q=np.array([10.,20.,-15.,30.,40.]);pose=mounted_fk(frames,q,mount)
+        angle=np.deg2rad(35.)
+        roll=np.array([[1.,0,0],[0,np.cos(angle),-np.sin(angle)],[0,np.sin(angle),np.cos(angle)]])
+        orientation=pose[:3,:3]@roll
+        goal=solve_pose(frames,mount,move(PAD,pose),orientation,[q],np.full(5,-120),np.full(5,120),normal_only=True)
+        achieved=mounted_fk(frames,goal,mount)
+        np.testing.assert_allclose(achieved[:3,0],orientation[:,0],atol=1e-9)
+        np.testing.assert_allclose(move(PAD,achieved),move(PAD,pose),atol=1e-9)
+        self.assertGreater(np.linalg.norm(achieved[:3,:3]-orientation),.1)
+
     def test_less_friction_requires_more_normal_force(self):
         a=evaluate(grip_mu=.5);b=evaluate(grip_mu=1.)
         self.assertAlmostEqual(a['normal_required_per_end_N'],2*b['normal_required_per_end_N'])
@@ -104,6 +116,27 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(result['assumptions']['effective_grip_mu'],2.)
         self.assertAlmostEqual(result['normal_required_per_end_N'],
                                evaluate(grip_mu=1.)['normal_required_per_end_N']/2.)
+
+    def test_measured_feedback_reduces_reachable_error(self):
+        frames=[]
+        for _ in range(5):
+            frame=np.array([[1,0,0,.04],[0,0,-1,0],[0,1,0,.03],[0,0,0,1]],float)
+            frames.append(frame)
+        measured=np.array([10.,-20.,30.,25.,-40.]);mount=np.eye(4)
+        pose=mounted_fk(frames,measured,mount);tip=move(PAD,pose)
+        desired=mounted_fk(frames,measured+np.array([.3,0,0,0,0]),mount)
+        target=move(PAD,desired)
+        bias=tracking_bias_update(frames,mount,measured,tip,target,desired[:3,:3],np.zeros(5))
+        corrected=move(PAD,mounted_fk(frames,measured+bias,mount))
+        self.assertLess(np.linalg.norm(corrected-target),np.linalg.norm(tip-target))
+        self.assertLessEqual(np.abs(bias).max(),.5+1e-12)
+        capped=tracking_bias_update(frames,mount,measured,tip,target,desired[:3,:3],np.ones(5)*6)
+        self.assertLessEqual(np.abs(capped).max(),6.)
+
+    def test_measured_feedback_rejects_invalid_observation(self):
+        with self.assertRaises(ValueError):
+            tracking_bias_update([np.eye(4)]*5,np.eye(4),np.zeros(5),
+                                 [float('nan'),0,0],[0,0,0],np.eye(3),np.zeros(5))
 
     def test_tracking_vector_decomposition_and_reach_bound(self):
         frames=[np.eye(4) for _ in range(5)]

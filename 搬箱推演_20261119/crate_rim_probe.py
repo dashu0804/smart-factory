@@ -1,9 +1,10 @@
-"""Loaded-crate diagnostic. Default only evaluates poses; --mode rim also tests lift and withdrawal.
-Run from the deployed leisaac root. Keep crate_feedback.py, geometry_replay.py and rim_waypoints.csv nearby.
+"""Loaded-crate diagnostic. rim_clamp + --mode lift tests a fixed-chassis 20 mm pickup.
+Run from the deployed leisaac root with the matching plan and helper files nearby.
 """
 import argparse
 import csv
 import json
+import hashlib
 from datetime import datetime
 from pathlib import Path
 import math
@@ -12,7 +13,7 @@ import sys
 
 import numpy as np
 from geometry_replay import JOINTS, PAD, fk, load_arm, move
-from crate_feedback import mounted_fk, box_target, solve_pose, describe_pose, rank_docks
+from crate_feedback import mounted_fk, box_target, solve_pose, describe_pose, rank_docks, tracking_bias_update
 
 
 def xyz_rotation(q):
@@ -39,8 +40,26 @@ def metrics(box, quat, fruits):
 def run(args, root, env):
     import torch
     from leisaac.utils.chassis import ChassisController
-    with Path(__file__).with_name('rim_waypoints.csv').open(encoding='utf-8') as f:
-        rows = list(csv.DictReader(f))
+    plan=None
+    if args.strategy=='rim_clamp':
+        plan=json.loads(Path(args.plan).read_text(encoding='utf-8'))
+        if not plan.get('waypoints') or plan.get('strategy')!='rim_clamp' or plan.get('sampled_mesh_checks',0)<1:
+            raise RuntimeError('No screened clamp path. Rebuild the plan before moving.')
+        if abs(getattr(args,'grasp_friction',2.)-plan['mu'])>1e-9:
+            raise RuntimeError('Friction differs from the contact model.')
+        for name,digest in plan['geometry_sha256'].items():
+            path=root/'assets/scenes/smart_factory'/name
+            if hashlib.sha256(path.read_bytes()).hexdigest()!=digest:
+                raise RuntimeError(f'Geometry changed: {name}; rerun the asset search and plan builder.')
+        rows=[]
+        for waypoint in plan['waypoints']:
+            row=dict(waypoint,mesh_hits='')
+            for side in ('L','R'):
+                row.update({side+'_'+joint:value for joint,value in zip(JOINTS,waypoint['arms'][side]['q_deg'])})
+            rows.append(row)
+    else:
+        with Path(__file__).with_name('rim_waypoints.csv').open(encoding='utf-8') as f:
+            rows = list(csv.DictReader(f))
     pick = [r for r in rows if r['stage'].startswith('pick') or r['stage']=='lift']
     if not pick or any(r['mesh_hits'] for r in pick if r['stage'].startswith('pick')):
         raise RuntimeError('Invalid approach pose file.')
@@ -48,7 +67,7 @@ def run(args, root, env):
     dt = float(env.step_dt if getattr(env,'_physics_handles_decimation',False) else env.physics_dt)
     sides = ('L','R')
     arms = [env.scene[n] for n in ('left_arm','right_arm')]
-    indices, bodies, bases, chains = [], [], [], []
+    indices, bodies, bases, chains, asset_paths = [], [], [], [], []
     for arm in arms:
         names = list(arm.data.joint_names)
         if set(names)!=set(JOINTS):
@@ -59,8 +78,11 @@ def run(args, root, env):
         asset = Path(arm.cfg.spawn.usd_path)
         if not asset.is_absolute():
             asset = root / asset
+        if plan and hashlib.sha256(asset.read_bytes()).hexdigest()!=plan['asset_sha256']:
+            raise RuntimeError('Arm asset differs from screened plan; rebuild using the current asset.')
         frames, _ = load_arm(asset, meshes=False)
         chains.append(frames)
+        asset_paths.append(asset)
     underbar_targets = {}
     if args.strategy == 'underbar':
         # Legacy hypothesis from historical commanded angles, NOT a measured contact.
@@ -113,9 +135,14 @@ def run(args, root, env):
               'start_chassis': list(ch.pose), 'settling': [], 'stages': []}
     report['schema_version'] = 2
     report['requested_grasp_friction'] = getattr(args,'grasp_friction',2.)
-    report['target_source'] = ('legacy_commanded_joint_angles_unvalidated_contact'
+    report['target_source'] = ('asset_screened_rim_clamp_plan' if plan else
+                               'legacy_commanded_joint_angles_unvalidated_contact'
                                if args.strategy=='underbar' else 'rim_waypoints')
     report['tracking_hold'] = []
+    report['adaptive_alignment'] = []
+    if plan:
+        report['clamp_plan']={'path':str(args.plan),'candidate':{k:plan['candidate'][k] for k in ('x_offset_m','radial_m','robustness_screen_mm')},
+                              'physical_validation':plan['physical_validation']}
     def save_report():
         report_path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding='utf-8')
     for k in range(math.ceil(args.settle_seconds/dt)):
@@ -144,6 +171,9 @@ def run(args, root, env):
     report['joint_limits_deg'] = limits.tolist()
     report['initial_frame_error_mm'] = ((predicted-refs())*1000).tolist()
     report['arm_assets'] = [str(a.cfg.spawn.usd_path) for a in arms]
+    report['arm_gravity_disabled'] = [bool(a.cfg.spawn.rigid_props.disable_gravity)
+                                      if getattr(a.cfg.spawn,'rigid_props',None) is not None else None
+                                      for a in arms]
     base_clearance = None
     if 'body_collider' in env.scene.keys():
         collider = env.scene['body_collider']
@@ -154,17 +184,18 @@ def run(args, root, env):
     report['base_front_clearance_m'] = base_clearance
     report['rack_front_x_assumed_m'] = getattr(args,'rack_front_x',2.47)
     save_report()
-    if np.max(np.linalg.norm(predicted-refs(),axis=1))>.003:
-        raise RuntimeError('USD chain and measured gripper frame differ by more than 3 mm; verify asset, joint order and XYZW.')
+    if np.max(np.linalg.norm(predicted-refs(),axis=1))>(.0005 if plan else .003):
+        raise RuntimeError(f'USD chain and measured gripper frame differ by more than {0.5 if plan else 3} mm; verify asset, joint order and XYZW.')
     nominal = observed.copy(); bias=np.zeros((2,5)); clock=0; phase='start'
     baseline=None
-    def tick(goal,jaws,mode,velocity=0.):
+    def tick(goal,jaws,mode,velocity=0.,integrate=True):
         nonlocal nominal,bias,clock
         measured=actual()
         # Bounded integral tracking compensation. Its cause may include gravity or contact.
         nominal[:,:5]=goal
         nominal[:,5]=jaws
-        bias=np.clip(bias+np.clip(goal-measured[:,:5],-4,4)*dt*1.8,-6,6)
+        if integrate:
+            bias=np.clip(bias+np.clip(goal-measured[:,:5],-4,4)*dt*1.8,-6,6)
         command=nominal.copy();command[:,:5]+=bias
         if velocity:
             chassis_yaw = ch.pose[2]
@@ -181,21 +212,39 @@ def run(args, root, env):
         if mode=='approach':
             if np.linalg.norm(b[:2]-b0[:2])>.006 or abs(b[2]-b0[2])>.006:
                 raise RuntimeError(f'{phase}: box shifted before pickup; delta={b-b0}')
+            if plan:
+                angle=np.rad2deg(np.arccos(np.clip((np.trace(xyz_rotation(qu).T@xyz_rotation(q))-1)/2,-1,1)))
+                if np.linalg.norm(b-b0)>.001 or angle>.25:
+                    raise RuntimeError(f'{phase}: box moved after registration; stop and re-register before retrying.')
         if mode in ('lift','carry') and (np.linalg.norm((b[:2]-b0[:2])-travel)>.010 or b[2]-b0[2]>.04):
             raise RuntimeError(f'{phase}: unintended displacement / launch; box={b}, chassis dx={dx:.4f}')
         if mode=='carry' and (slip>.010 or zmin<.586 or not -.001<=dx<=args.withdraw_cm/100+.002):
             raise RuntimeError(f'{phase}: slip={slip:.4f}, min bottom z={zmin:.4f}, signed dx={dx:.4f}')
+    plan_cache={}
     def goal_for(row):
+        key=(row['stage'],float(row['u']))
+        if key in plan_cache:return plan_cache[key]
         goals, refs_out = [], []
         for i,side in enumerate(sides):
             target, orientation = target_for(row,side)
             seed = np.array([float(row[side+'_'+j]) for j in JOINTS[:5]])
+            seeds=[seed] if plan else [seed,actual()[i,:5]]
             goal = solve_pose(chains[i],mount_poses[i],target,orientation,
-                              [seed,actual()[i,:5]],low[i,:5],high[i,:5])
+                              seeds,low[i,:5],high[i,:5],normal_only=bool(plan))
+            if plan:
+                pose=mounted_fk(chains[i],goal,mount_poses[i])
+                normal_error=np.rad2deg(np.arccos(np.clip(pose[:3,0]@orientation[:,0],-1,1)))
+                if np.linalg.norm(move(PAD,pose)-target)>.0005 or normal_error>.5:
+                    raise RuntimeError(f'{row["stage"]} {side}: measured-pose IK/normal gate failed before motion.')
             goals.append(goal)
             refs_out.append(target)
         return np.array(goals),np.array(refs_out)
     def target_for(row,side):
+        if plan:
+            arm=row['arms'][side]
+            relative=xyz_rotation(qu) @ np.array([[0.,1.,0.],[-1.,0.,0.],[0.,0.,1.]])
+            target=b0+relative@np.array(arm['offset'])+[0,0,row['lift_m']]
+            return target,relative@np.array(arm['rotation'])
         if args.strategy == 'rim':
             return box_target(row,b0,xyz_rotation(qu),side)
         offset, orientation = underbar_targets[side]
@@ -225,6 +274,9 @@ def run(args, root, env):
             data['bias_at_limit'] = (np.abs(bias[i])>=5.999).tolist()
             data['radial_error_mm'] = float((observed_refs[i]-target[i]) @ xyz_rotation(qu)[:,0]
                                              * (-1 if side=='L' else 1) * 1000)
+            if plan:
+                measured_rotation=xyz_rotation(read_first(arms[i].data.body_quat_w)[bodies[i]])
+                data['measured_normal_error_deg']=float(np.rad2deg(np.arccos(np.clip(measured_rotation[:,0]@orientation[:,0],-1,1))))
             for field in ('applied_torque','computed_torque','joint_effort_limits','joint_stiffness',
                           'joint_damping','joint_vel'):
                 values = getattr(arms[i].data,field,None)
@@ -235,6 +287,11 @@ def run(args, root, env):
             report['stages'].append(entry)
             save_report()
         return entry
+    if plan:
+        from crate_clamp_preflight import check_approach
+        plan_cache,checks=check_approach(root,asset_paths,chains,mount_poses,b0,xyz_rotation(qu),actual(),pick,goal_for,plan)
+        report['measured_pose_approach_checks']=checks;save_report()
+        print(f'MEASURED_POSE_PREFLIGHT_PASS: {checks} paired samples, approach/closure/lift/return.',flush=True)
     if args.mode == 'diagnose':
         endpoints = [r for r in pick if r['stage'].startswith('pick') and float(r['u'])==1]
         for row in endpoints:
@@ -278,40 +335,111 @@ def run(args, root, env):
                         report['tracking_hold'].append(sample)
                         save_report()
                 err=refs()-target
-                diagnose(row,goal,target)
+                if getattr(args,'adaptive_align',True):
+                    threshold=(.001 if plan else .002) if phase=='pick3' else .005
+                    radial_tolerance=.001 if plan else .0005
+                    for attempt in range(3):
+                        before=float(np.max(np.linalg.norm(err,axis=1)))
+                        radial=(err@xyz_rotation(qu)[:,0])*np.array([-1.,1.])
+                        if before<=threshold and (phase!='pick3' or np.max(abs(radial))<=radial_tolerance):break
+                        for _ in range(8):
+                            measured=actual();points=refs();current_mounts=mounts()
+                            for arm_index,side in enumerate(sides):
+                                _,orientation=target_for(row,side)
+                                if plan:orientation=mounted_fk(chains[arm_index],goal[arm_index],current_mounts[arm_index])[:3,:3]
+                                bias[arm_index]=tracking_bias_update(chains[arm_index],current_mounts[arm_index],
+                                    measured[arm_index,:5],points[arm_index],target[arm_index],orientation,bias[arm_index])
+                            for _ in range(math.ceil(.1/dt)):
+                                tick(goal,[24.,24.],'approach',integrate=False)
+                            sample=diagnose(row,goal,target,store_entry=False)
+                            sample['attempt']=attempt+1
+                            report['adaptive_alignment'].append(sample);save_report()
+                        err=refs()-target
+                        after=float(np.max(np.linalg.norm(err,axis=1)))
+                        if before-after<.0001:
+                            report['alignment_stop']='less than 0.1 mm progress in 0.8 s; possible blockage or saturation'
+                            save_report();break
+                state=diagnose(row,goal,target)
                 print(phase,'gripper error mm',np.round(err*1000,1).tolist(),flush=True)
-                if np.max(np.linalg.norm(err,axis=1))>(.002 if phase=='pick3' else .005):
+                if np.max(np.linalg.norm(err,axis=1))>((.001 if plan else .002) if phase=='pick3' else .005):
                     raise RuntimeError(f'{phase}: tracking window missed; correct docking / gravity compensation.')
                 if phase=='pick3':
+                    if plan and max(a['measured_normal_error_deg'] for a in state['arms'].values())>1.:
+                        raise RuntimeError('Fixed-finger support normal is not aligned within 1 degree.')
                     north_end=xyz_rotation(qu)[:2,0]
                     radial=(err[:,:2]@north_end)*np.array([-1.,1.])
-                    if np.max(np.abs(radial))>.0005:
+                    if np.max(np.abs(radial))>(.001 if plan else .0005):
                         raise RuntimeError(f'{phase}: radial errors in mm={np.round(1000*radial,2)}; positive means outward. Re-register the box before closing.')
         if args.mode == 'approach':
             print('APPROACH_DONE: jaws stayed open; inspect diagnosis before testing contact.',flush=True)
             return
         phase='jaw_contact'
         g=np.array([24.,24.]);latched=np.zeros(2,dtype=bool);count=np.zeros(2,int)
+        jaw_min=low[:,5]+.5 if plan else np.array([-4.,-4.])
         free_error=actual()[:,5]-g
         for _ in range(math.ceil(10/dt)):
-            g[~latched]=np.maximum(g[~latched]-4*dt,-4)
+            g[~latched]=np.maximum(g[~latched]-4*dt,jaw_min[~latched])
             tick(goal,g,'approach');meas=actual()[:,5]
             blocked=(meas-g-free_error)>.9
             count=np.where(blocked,count+1,0)
             new=(~latched)&(count>=math.ceil(.25/dt))
-            g[new]=np.clip(meas[new]-.6,-4,24);latched|=new
+            g[new]=np.clip(meas[new]-.6,jaw_min[new],24);latched|=new
             if latched.all(): break
         if not latched.all():
             raise RuntimeError(f'Both sides did not latch: {latched} measured={actual()[:,5]}')
         print(phase,'measured angles',actual()[:,5].round(2).tolist(),flush=True)
+        if plan:
+            preload=actual()[:,5].copy();report['grip_preload']=[]
+            for arm_index,side in enumerate(sides):
+                arm=arms[arm_index];joint_index=indices[arm_index][5]
+                model_angle=plan['candidate']['arms'][side]['jaw_contact']['jaw']
+                if abs(preload[arm_index]-model_angle)>2.:
+                    raise RuntimeError('Jaw obstruction is inconsistent with the predicted rim contact; do not preload.')
+                modeled=np.array(plan['candidate']['equilibrium']['arms'][side]['torque_Nm'])
+                stiffness_all=read_first(arm.data.joint_stiffness)[indices[arm_index]]
+                limits_all=read_first(arm.data.joint_effort_limits)[indices[arm_index]]
+                if (not np.isfinite(np.r_[stiffness_all,limits_all]).all() or np.any(stiffness_all<=0)
+                    or np.any(limits_all<1.15*abs(modeled))
+                    or np.any(np.rad2deg(1.15*abs(modeled)/stiffness_all)>6.)):
+                    raise RuntimeError('Runtime arm drives differ from the bounded static force model.')
+                stiffness=read_first(arm.data.joint_stiffness)[joint_index]
+                capacity=read_first(arm.data.joint_effort_limits)[joint_index]
+                torque=1.15*plan['candidate']['equilibrium']['arms'][side]['torque_Nm'][5]
+                if not np.isfinite([stiffness,capacity,torque]).all() or stiffness<=0 or capacity<=abs(torque) or torque>=0:
+                    raise RuntimeError('Runtime gripper drive cannot supply the modeled preload.')
+                delta=math.degrees(torque/stiffness)
+                if abs(delta)>6 or not low[arm_index,5]+.2<preload[arm_index]+delta<high[arm_index,5]-.2:
+                    raise RuntimeError('Modeled preload exceeds the bounded jaw command range.')
+                preload[arm_index]+=delta
+                report['grip_preload'].append({'side':side,'requested_torque_Nm':torque,'offset_deg':delta})
+            phase='grip_preload';ramp(goal,preload,1.,'approach');g=preload;save_report()
+            report['preload_status']='commanded only; actual holding ability is tested by the following measured lift'
+        grasp_goal=goal.copy()
         for row in (r for r in pick if r['stage']=='lift'):
             phase='lift';goal,target=goal_for(row);ramp(goal,g,.25,'lift')
         phase='static_hold'
-        for _ in range(math.ceil(1/dt)):
+        for _ in range(math.ceil(3/dt)):
             tick(goal,g,'lift')
             b,_,(tilt,zmin,_,_)=scene()
             if zmin<.586 or b[2]-b0[2]<.010:
                 raise RuntimeError(f'Load did not clear shelf: bottom z={zmin:.4f}, lift={b[2]-b0[2]:.4f}')
+        if args.mode=='lift':
+            report['lift_pass']={'height_m':float(b[2]-b0[2]),'hold_s':3.,'chassis_xy':list(ch.pose[:2])}
+            save_report()
+            phase='return_to_shelf';ramp(grasp_goal,g,2.,'lift')
+            for _ in range(math.ceil(1/dt)):tick(grasp_goal,g,'lift')
+            b,_,(tilt,zmin,_,inside)=scene()
+            if abs(zmin-initial[1])>.002 or np.linalg.norm(b[:2]-b0[:2])>.003 or tilt>3 or not inside:
+                raise RuntimeError('Return-to-shelf gate failed; jaws remain closed until trial shutdown.')
+            phase='release_on_shelf';ramp(grasp_goal,[24.,24.],1.,'lift')
+            released=b.copy()
+            for _ in range(math.ceil(1/dt)):tick(grasp_goal,[24.,24.],'lift')
+            b,_,(tilt,zmin,_,inside)=scene()
+            if abs(zmin-initial[1])>.002 or np.linalg.norm(b-released)>.002 or tilt>3 or not inside:
+                raise RuntimeError('Released box did not remain stationary on the shelf.')
+            report['lift_trial_complete']=True;save_report()
+            print('LIFT_TRIAL_COMPLETE: lifted, held 3 s, returned to shelf; chassis stayed fixed.',flush=True)
+            return
         baseline=b.copy();dist=args.withdraw_cm/100; phase='withdraw'
         if dist:
             n=math.ceil(1.5*dist/(.01*dt));prev=0.
@@ -331,8 +459,11 @@ def main():
     p.add_argument('--root',type=Path,default=Path.cwd())
     p.add_argument('--withdraw-cm',type=int,choices=(0,5,15,35),default=5)
     p.add_argument('--log-dir',type=Path,default=Path('logs/rim_probe'))
-    p.add_argument('--mode',choices=('diagnose','approach','rim'),default='diagnose')
-    p.add_argument('--strategy',choices=('rim','underbar'),default='rim')
+    p.add_argument('--mode',choices=('diagnose','approach','lift','rim'),default='diagnose')
+    p.add_argument('--adaptive-align',action=argparse.BooleanOptionalAction,default=True,
+                   help='Bounded measured-pose alignment; stop when corrections do not converge.')
+    p.add_argument('--strategy',choices=('rim','underbar','rim_clamp'),default='rim')
+    p.add_argument('--plan',type=Path,default=Path(__file__).with_name('rim_clamp_plan.json'))
     p.add_argument('--start-x',type=float,default=2.70)
     p.add_argument('--start-y',type=float,default=.85)
     p.add_argument('--start-yaw',type=float,default=180.)
@@ -347,6 +478,10 @@ def main():
     args=p.parse_args();root=args.root.resolve()
     if args.strategy=='underbar' and args.mode!='diagnose':
         p.error('Underbar transfer currently supports diagnose only; its new approach has no collision validation.')
+    if args.strategy=='rim_clamp' and args.mode=='rim':
+        p.error('The new clamp plan is lift-only. Use --mode lift, approach or diagnose.')
+    if args.strategy=='rim_clamp' and args.dock_search:
+        p.error('The screened clamp plan keeps the chassis fixed; docking search is not applicable.')
     if not (.8<=args.tracking_hold_seconds<=3 and 0<=args.grasp_friction<=5
             and np.isfinite(args.rack_front_x)):
         p.error('Use a finite .8..3 second tracking hold, friction 0..5, and a finite rack front.')
@@ -369,7 +504,8 @@ def main():
         from isaaclab_tasks.utils import parse_env_cfg
         from leisaac.utils.sim_modes import ensure_observations
         cfg=parse_env_cfg('LeIsaac-SmartFactory-v0',device='cuda:0',num_envs=1)
-        cfg.use_teleop_device('bi-keyboard')
+        # Direct joint targets need no keyboard action setup. Preserve repository
+        # gravity/actuator defaults; keyboard setup would silently disable arm gravity.
         ensure_observations(cfg)
         cfg.seed=0; cfg.recorders=None
         env=gym.make('LeIsaac-SmartFactory-v0',cfg=cfg).unwrapped

@@ -10,6 +10,30 @@ def mounted_fk(frames, joint_degrees, mount):
     return pose
 
 
+def tracking_bias_update(frames,mount,measured,tip,target,rotation,bias):
+    """Bounded measured-pose correction; never changes the geometric target.
+    One update requests <=2 mm translation, <=1 degree rotation and <=0.5 deg/joint.
+    The cumulative drive bias stays within the existing +/-6 degree limit.
+    """
+    measured=np.asarray(measured,dtype=float);bias=np.asarray(bias,dtype=float)
+    pose=mounted_fk(frames,measured,mount)
+    def features(q):
+        t=mounted_fk(frames,q,mount)
+        return np.r_[move(PAD,t)*1000.,20.*t[:3,:3].ravel()]
+    jac=np.column_stack([(features(measured+d)-features(measured-d))/.02
+                        for d in np.eye(5)*.01])
+    delta=np.asarray(target)-np.asarray(tip)
+    delta*=min(1.,.002/max(np.linalg.norm(delta),1e-12))
+    angle=np.arccos(np.clip((np.trace(rotation.T@pose[:3,:3])-1)/2,-1,1))
+    orient=(rotation-pose[:3,:3])*min(1.,np.deg2rad(1.)/max(angle,1e-12))
+    residual=np.r_[delta*1000.,20.*orient.ravel()]
+    if not np.isfinite(np.r_[jac.ravel(),residual,bias]).all():
+        raise ValueError('Nonfinite feedback state.')
+    correction=np.linalg.solve(jac.T@jac+np.eye(5)*.25,jac.T@residual)
+    correction*=min(1.,.5/max(np.abs(correction).max(),1e-12))
+    return np.clip(bias+correction,-6.,6.)
+
+
 def box_target(row, box, rotation, side):
     # Old rows describe a crate rotated +90 degrees. Rotate both point and tool.
     relative = rotation @ rz(-90)[:3, :3]
@@ -24,11 +48,12 @@ def box_target(row, box, rotation, side):
     return point, tool_rotation
 
 
-def solve_pose(frames, mount, point, rotation, seeds, low, high):
+def solve_pose(frames, mount, point, rotation, seeds, low, high, normal_only=False):
     """Bounded damped least squares with line search; caller inspects all residuals."""
     def residual(joints):
         pose = mounted_fk(frames, joints, mount)
-        return np.r_[move(PAD, pose) - point, .04 * (pose[:3, :3] - rotation).ravel()]
+        orientation=(pose[:3,0]-rotation[:,0]) if normal_only else (pose[:3,:3]-rotation).ravel()
+        return np.r_[move(PAD, pose) - point, .04 * orientation]
 
     best = None
     for seed in seeds:
