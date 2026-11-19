@@ -47,6 +47,18 @@ for attempt in 1 2; do
   echo "   ✗ 未收敛，重试" | tee -a "$LOG"
 done
 
+# ★ 对齐失败必须终止：两次重试都 FAIL 时不得进入抓取。
+#   依据 11_现场运行/05：香蕉 3.7 在 11.3 mm 偏差下首包动作塌缩、整回合抓空，
+#   带着坏位姿去抓只会浪费时间并污染结果，故直接中止本次运行。
+ALIGN_OK=$(python3 -c "import json,sys;d=json.load(open('$ALIGN_JSON'));print(1 if d.get('ok') else 0)" 2>/dev/null || echo 0)
+if [ "$ALIGN_OK" != "1" ]; then
+  echo "== ✗ 停车对齐未达标，中止（不进入抓取） ==" | tee -a "$LOG"
+  echo "   实测：$(cat "$ALIGN_JSON" 2>/dev/null | head -c 200)" | tee -a "$LOG"
+  echo "   应急放宽：ALIGN_PASS_MM=12 ALIGN_PASS_DEG=0.35 bash tools/run_competition.sh" | tee -a "$LOG"
+  kill "$SIM_PID" "$BR_PID" 2>/dev/null
+  exit 2
+fi
+
 # 抓取阶段不再回到"理想位"，而是用**车真正停下的位置**（保留导航误差）
 START_X=2.70; START_Y=0.95; START_YAW=3.1416
 if [ -f "$ALIGN_JSON" ]; then
