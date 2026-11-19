@@ -35,6 +35,8 @@ import math
 import multiprocessing
 import os
 import sys
+
+import numpy as np
 import time
 
 if multiprocessing.get_start_method() != "spawn":
@@ -51,6 +53,13 @@ while _p != os.path.dirname(_p):
     _p = os.path.dirname(_p)
 
 from isaaclab.app import AppLauncher
+
+#: 作业位姿抖动（数采用）：每条 demo 换一个停车位姿，覆盖真实停车误差。
+#: 默认 0 = 关闭，行为与未打补丁前完全一致。
+JITTER_MM = float(os.environ.get("LEISAAC_JITTER_MM", "0"))
+JITTER_YAW_DEG = float(os.environ.get("LEISAAC_JITTER_YAW", "0"))
+JITTER_SEED = int(os.environ.get("LEISAAC_LAYOUT_SEED", "0"))
+_jitter_rng = None
 
 parser = argparse.ArgumentParser(description="ROS2 键盘遥控底盘（Isaac Sim 侧）")
 parser.add_argument("--task", type=str, default="LeIsaac-SmartFactory-v0", help="任务名（决定场景与机器人）")
@@ -611,6 +620,27 @@ class Hud:
                 label.text = val
 
 
+def apply_jittered_start_pose(chassis, start_x: float, start_y: float, start_yaw: float) -> None:
+    """把作业位姿按 LEISAAC_JITTER_* 随机偏置后写一次（未启用时等于原样重写）。
+
+    必须紧接在 env.reset() 之后、chassis.apply_pose() 之前调用：
+    reset 会把手臂写回场景初始位姿，本函数把整台机器人摆到抖动后的作业位。
+    """
+    global _jitter_rng
+    if JITTER_MM <= 0.0 and JITTER_YAW_DEG <= 0.0:
+        chassis.apply_pose()
+        return
+    if _jitter_rng is None:
+        import numpy as _np
+
+        _jitter_rng = _np.random.default_rng(JITTER_SEED)
+    _dx, _dy = _jitter_rng.uniform(-JITTER_MM, JITTER_MM, size=2) / 1000.0
+    _dyaw = math.radians(_jitter_rng.uniform(-JITTER_YAW_DEG, JITTER_YAW_DEG))
+    chassis.set_pose(start_x + _dx, start_y + _dy, start_yaw + _dyaw)
+    chassis.apply_pose()
+    print(f"[jitter] 作业位姿 → ({start_x+_dx:.4f}, {start_y+_dy:.4f}, "
+          f"{math.degrees(start_yaw+_dyaw):.3f}°)", flush=True)
+
 def main() -> int:
     env_cfg = build_env()
     env = gym.make(args_cli.task, cfg=env_cfg).unwrapped
@@ -772,7 +802,8 @@ def main() -> int:
     def _begin_episode(why: str) -> None:
         """开始新的一条：**复位场景**（保证每条起点一致）+ 打开录制。"""
         env.reset()
-        chassis.apply_pose()  # 复位只把手臂/货物写回初始位姿，底盘留在原地
+        # 作业位姿抖动（LEISAAC_JITTER_MM=0 时等价于原来的 apply_pose()）
+        apply_jittered_start_pose(chassis, start_x, start_y, start_yaw)
         if args_cli.record:
             manual_terminate(env, False)  # 新的一条先标"未成功"
             _set_recording_active(True)
@@ -1086,6 +1117,8 @@ def main() -> int:
                     manual_terminate(env, True)
             if should_reset_recording_instance:
                 env.reset()
+                # ── 作业位姿抖动（同一函数，两条 reset 路径共用）
+                apply_jittered_start_pose(chassis, start_x, start_y, start_yaw)
                 # ★ 换一条 demo 时机械臂必须还贴在底盘上：env.reset() 会把两条手臂写回
                 #   场景初始位姿（实测臂-底盘间距 0.20 m → **2.78 m**，底盘自己不动），
                 #   不摆回来的话机器人"底盘在柜子前、胳膊在起点飘着"，数采直接废掉。
