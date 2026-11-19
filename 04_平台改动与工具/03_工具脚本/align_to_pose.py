@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 
 import rclpy
@@ -167,8 +168,12 @@ def main() -> int:
     x1, y1, yaw1 = node.pose
     e_mm = math.hypot(args.x - x1, args.y - y1) * 1000.0
     e_deg = math.degrees(abs(wrap(args.yaw - yaw1)))
-    # 验收门槛：实测"≤12 mm 且 ≤0.35°"模型都能干（3.6 在 0.11° 为 95%）
-    pass_mm, pass_deg = 12.0, 0.35
+    # 验收门槛：**默认 4 mm / 0.05°**（依据 11_现场运行/05 与 08 的收紧结论：
+    # 香蕉 3.7 在 11.3 mm 偏差时首包动作塌缩、整回合抓空，4 mm 以内才是 40/40 的条件）。
+    # 旧值 12 mm / 0.35° 会让"明显停歪"仍判 PASS，已废弃。
+    # 应急可放宽：ALIGN_PASS_MM=12 ALIGN_PASS_DEG=0.35，但必须口头说明风险。
+    pass_mm = float(os.environ.get("ALIGN_PASS_MM", "4.0"))
+    pass_deg = float(os.environ.get("ALIGN_PASS_DEG", "0.05"))
     ok_pass = bool(e_mm <= pass_mm and e_deg <= pass_deg)
     print(f"[align] 结束：({x1:.4f}, {y1:.4f}, {math.degrees(yaw1):.3f}°)  "
           f"残差 {e_mm:.1f} mm / {e_deg:.3f}°  {'PASS' if ok_pass else 'FAIL'}", flush=True)
