@@ -82,13 +82,26 @@ parser.add_argument("--drive_park", action="store_true", default=False,
 parser.add_argument("--park_goal", type=str, default="3.55,2.55,1.5708",
                     help="停放区目标 x,y,yaw（世界坐标）")
 parser.add_argument("--drive_max_steps", type=int, default=1600)
-parser.add_argument("--drive_waypoints", type=str, default="",
-                    help="折线航点，分号分隔的 x,y,yaw；给出后按航点逐段行驶（避免直线穿过货架）")
-parser.add_argument("--drive_first", action="store_true", default=False,
-                    help="先让车从出生点自己开到作业位（start_x/y/yaw），全过程录帧，再开始抓取")
-parser.add_argument("--spawn", type=str, default="0.45,2.55,0.0",
-                    help="--drive_first 的出生点 x,y,yaw（世界坐标）")
 parser.add_argument("--headless", dest="headless_flag", action="store_true", default=False)
+parser.add_argument("--object", type=str, default="banana",
+                    help="被操作物体名（banana / eggplant）；本脚本原为香蕉写死")
+parser.add_argument("--strict_dxy", type=float, default=0.11, help="严格判据：横向阈值（米）")
+parser.add_argument("--strict_zlo", type=float, default=None,
+                    help="严格判据：高度下限（世界 z）；缺省 = 盒心 z-0.12")
+parser.add_argument("--strict_zhi", type=float, default=None,
+                    help="严格判据：高度上限（世界 z）；缺省 = 盒心 z-0.02")
+parser.add_argument("--render_warmup", type=int, default=0,
+                    help="reset 之后只渲染不推进物理的帧数（让抗锯齿历史收敛，不改变机械臂状态）")
+parser.add_argument("--pose_list", type=str, default="",
+                    help="逐局底盘位姿偏置文件，每行 dx,dy,dyaw_deg（米/米/度）；第 N 局取第 N 行")
+parser.add_argument("--scripted_grip", action="store_true",
+                    help="左夹爪改用状态机时序（张开→抓取→保持→释放），手臂仍由策略输出")
+parser.add_argument("--reset_warmup", type=int, default=1,
+                    help="reset 之后走多少步零动作热身（让渲染器抗锯齿历史收敛）")
+parser.add_argument("--action_scale", type=float, default=1.0,
+                    help="把模型输出动作乘以该系数再喂给环境（用于验证幅度偏大的假设）")
+parser.add_argument("--strict", action="store_true", default=False,
+                    help="严格成功判据：横向在盒内 + 高度低于盒沿且在盒底之上 + 物体基本静止")
 AppLauncher.add_app_launcher_args(parser)
 args_cli = parser.parse_args()
 args_cli.enable_cameras = True  # 策略要看三路相机，必须开
@@ -96,6 +109,11 @@ args_cli.headless = bool(args_cli.headless_flag)
 
 app_launcher = AppLauncher(vars(args_cli))
 simulation_app = app_launcher.app
+
+if args_cli.reset_warmup < 0:  # 调试开关：热身步数传负数 = 关闭抗锯齿
+    import carb  # noqa: E402
+    carb.settings.get_settings().set("/rtx/post/aa/op", 0)
+    print("[eval] 已尝试关闭抗锯齿 (/rtx/post/aa/op=0)", flush=True)
 
 import gymnasium as gym  # noqa: E402
 import numpy as np  # noqa: E402
@@ -224,13 +242,12 @@ def park_arm(env, target_deg, steps: int, record_dir: str = "", ep: int = 1, rec
     return final
 
 
-def drive_to_pose(env, chassis, goal, max_steps: int = 1600, tol_m: float = 0.004,
-                  tol_deg: float = 0.05, record_dir: str = "", ep: int = 1,
+def drive_to_pose(env, chassis, goal, max_steps: int = 1600, tol_m: float = 0.012,
+                  tol_deg: float = 0.35, record_dir: str = "", ep: int = 1,
                   record_offset: int = 0):
-    """用底盘闭环把车开到 (x, y, yaw)：两段式（粗调 0.12 m/s → 精调 0.015 m/s）。
+    """用底盘闭环把车开到 (x, y, yaw)：速度上限 0.12 m/s，接近目标自动降速。
 
     与 ROS 侧的 align_to_pose.py 同一套算法，只是直接调 ChassisController。
-    末段必须压到毫米级——策略模型对停车误差很敏感（1 cm 就可能抓空）。
     """
     gx, gy, gyaw = float(goal[0]), float(goal[1]), float(goal[2])
     for k in range(int(max_steps)):
@@ -240,17 +257,13 @@ def drive_to_pose(env, chassis, goal, max_steps: int = 1600, tol_m: float = 0.00
         eyaw = math.atan2(math.sin(gyaw - yaw), math.cos(gyaw - yaw))
         if dist < tol_m and abs(math.degrees(eyaw)) < tol_deg:
             break
-        # 分段限速：远处快、近处很慢，避免冲过头
-        if dist < 0.03:
-            cap, gain = 0.012, 5.0
-        elif dist < 0.08:
-            cap, gain = 0.030, 4.0
+        cap = 0.12
+        if dist < 0.08:
+            cap = 0.045
         elif dist < 0.20:
-            cap, gain = 0.080, 3.0
-        else:
-            cap, gain = 0.150, 2.5
-        vx_b = max(-cap, min(cap, gain * (dx * math.cos(yaw) + dy * math.sin(yaw))))
-        vy_b = max(-cap, min(cap, gain * (-dx * math.sin(yaw) + dy * math.cos(yaw))))
+            cap = 0.09
+        vx_b = max(-cap, min(cap, 3.0 * (dx * math.cos(yaw) + dy * math.sin(yaw))))
+        vy_b = max(-cap, min(cap, 3.0 * (-dx * math.sin(yaw) + dy * math.cos(yaw))))
         wz = max(-0.8, min(0.8, 1.5 * eyaw))
         chassis.step(float(vx_b), float(vy_b), float(wz), env.step_dt)
         obs_k, _, _, _, _ = env.step(torch.zeros(1, 16, device=env.device))
@@ -265,29 +278,9 @@ def drive_to_pose(env, chassis, goal, max_steps: int = 1600, tol_m: float = 0.00
     d = math.hypot(gx - x, gy - y)
     e = math.degrees(abs(math.atan2(math.sin(gyaw - yaw), math.cos(gyaw - yaw))))
     ok = bool(d <= tol_m and e <= tol_deg)
-    print(f"[drive] 目标 ({gx:.3f}, {gy:.3f}, {math.degrees(gyaw):.1f}°) → 实际 "
-          f"({x:.4f}, {y:.4f}, {math.degrees(yaw):.3f}°) "
-          f"残差 {d*1000:.2f} mm / {e:.3f}°  {'PASS' if ok else 'FAIL'}", flush=True)
-    return ok, k
-
-
-def drive_path(env, chassis, points, max_steps_per_leg: int = 1600,
-               record_dir: str = "", ep: int = 1, record_offset: int = 0):
-    """沿航点折线行驶：points = [(x,y,yaw), ...]（第一点是当前位置的目标）。
-
-    直线直达会从货架中间穿过去（车是运动学闭环、不做避障规划），所以必须给折线航点：
-    先沿走廊开到与柜子齐平的 x，再右转贴到柜子前面，再右转正对柜子，最后微调。
-    """
-    used = 0
-    all_ok = True
-    for i, pt in enumerate(points, start=1):
-        ok, steps = drive_to_pose(env, chassis, pt, max_steps_per_leg,
-                                  record_dir=record_dir, ep=ep,
-                                  record_offset=record_offset + used)
-        print(f"[drive] 第 {i}/{len(points)} 段航点完成（{steps} 步）", flush=True)
-        used += steps
-        all_ok = all_ok and ok
-    return all_ok, used
+    print(f"[drive] 停放区 ({gx:.2f}, {gy:.2f}) → 实际 ({x:.4f}, {y:.4f}, {math.degrees(yaw):.2f}°) "
+          f"残差 {d*1000:.1f} mm / {e:.2f}°  {'PASS' if ok else 'FAIL'}", flush=True)
+    return ok
 
 
 def main() -> int:
@@ -311,51 +304,27 @@ def main() -> int:
     os.makedirs(args_cli.out, exist_ok=True)
     results = []
 
-    # ── 可选的"第一段"：从出生点自己开到作业位，全过程录帧 ──────────────
-    rec_base = 0
-    if args_cli.drive_first:
-        spawn = [float(v) for v in args_cli.spawn.split(",")]
-        assert len(spawn) == 3, "--spawn 需要 3 个数 x,y,yaw"
-        goal = [args_cli.start_x, args_cli.start_y, args_cli.start_yaw]
-        obs, _ = env.reset()
-        chassis.set_pose(spawn[0], spawn[1], spawn[2])
-        obs, _, _, _, _ = env.step(torch.zeros(1, 16, device=env.device))
-        print(f"[eval] 出生点 {spawn} → 开车到作业位 {goal}", flush=True)
-        if args_cli.drive_waypoints.strip():
-            pts = []
-            for seg in args_cli.drive_waypoints.split(";"):
-                seg = seg.strip()
-                if not seg:
-                    continue
-                v = [float(t) for t in seg.split(",")]
-                assert len(v) == 3, f"航点格式应为 x,y,yaw：{seg}"
-                pts.append(v)
-            print(f"[eval] 折线航点 {len(pts)} 个：{pts}", flush=True)
-            drive_path(env, chassis, pts, args_cli.drive_max_steps,
-                       record_dir=args_cli.record_dir, ep=1, record_offset=0)
-        else:
-            drive_to_pose(env, chassis, goal, args_cli.drive_max_steps,
-                          record_dir=args_cli.record_dir, ep=1, record_offset=0)
-        x, y, yaw = chassis.pose
-        print(f"[eval] 实测落点 x={x:.6f} y={y:.6f} yaw={math.degrees(yaw) if abs(yaw) <= math.pi else yaw:.6f}",
-              flush=True)
-        args_cli.start_x, args_cli.start_y, args_cli.start_yaw = float(x), float(y), float(yaw)
-        rec_base = int(args_cli.drive_max_steps)  # 抓取帧接着编号，避免覆盖开车帧
-        # 关键：速度闭环开车后，相机/传感器世界位姿没有跟着刷新（观测会变成歪的），
-        # 必须 env.reset() + set_pose(实测位姿) 重新对齐一次——与常规评测路径完全一致。
-        obs, _ = env.reset()
-        chassis.set_pose(float(x), float(y), float(yaw))
-        obs, _, _, _, _ = env.step(torch.zeros(1, 16, device=env.device))  # 刷新观测
-        kept_obs = obs
-
     for ep in range(1, args_cli.episodes + 1):
-        if args_cli.drive_first and ep == 1:
-            obs = kept_obs  # 保留第一段开过来的结果，不再复位移位
-        else:
-            obs, _ = env.reset()
-            chassis.set_pose(args_cli.start_x, args_cli.start_y, args_cli.start_yaw)
+        obs, _ = env.reset()
+        _px, _py, _pyaw = args_cli.start_x, args_cli.start_y, args_cli.start_yaw
+        if args_cli.pose_list:
+            _rows = [r for r in open(args_cli.pose_list, encoding="utf-8").read().splitlines()
+                     if r.strip() and not r.strip().startswith("#")]
+            _k = min(ep - 1, len(_rows) - 1)
+            _dx, _dy, _dyaw = [float(v) for v in _rows[_k].split(",")[:3]]
+            _px, _py = args_cli.start_x + _dx, args_cli.start_y + _dy
+            _pyaw = args_cli.start_yaw + math.radians(_dyaw)
+            print(f"[eval] 位姿偏置 ep{ep}：dx={_dx*1000:+.1f}mm dy={_dy*1000:+.1f}mm dyaw={_dyaw:+.2f}°"
+                  f" → ({_px:.4f}, {_py:.4f}, {math.degrees(_pyaw):.3f}°)", flush=True)
+        chassis.set_pose(_px, _py, _pyaw)
         # 摆好底盘后走一个零动作步，让观测刷新（零增量 = 保持当前位姿）
-        obs, _, _, _, _ = env.step(torch.zeros(1, 16, device=env.device))
+        if args_cli.render_warmup > 0:
+            from isaaclab.sim import SimulationContext
+            _sim = SimulationContext.instance()
+            for _ in range(args_cli.render_warmup):
+                _sim.render()
+        for _ in range(max(1, args_cli.reset_warmup)):
+            obs, _, _, _, _ = env.step(torch.zeros(1, 16, device=env.device))
 
         if args_cli.prime_npz:
             prime = np.load(args_cli.prime_npz)
@@ -364,20 +333,48 @@ def main() -> int:
                 obs, _, _, _, _ = env.step(a)
             print(f"[eval] 已用 {prime.shape[0]} 步示范动作热身（打破静止死锁）", flush=True)
 
+        _o = obs["policy"] if "policy" in obs else obs
+        import os as _os
+        _os.makedirs("/tmp/imgcmp", exist_ok=True)
+        _m = {}
+        for _k in CAMERAS:
+            if _k not in _o:
+                continue
+            _vv = _o[_k]
+            _vv = _vv[0].cpu().numpy() if torch.is_tensor(_vv) else np.asarray(_vv)
+            Image.fromarray(np.asarray(_vv, dtype=np.uint8)).save(f"/tmp/imgcmp/ep{ep}_{_k}.png")
+            _v = _o[_k]
+            _v = _v[0].cpu().numpy() if torch.is_tensor(_v) else np.asarray(_v)
+            _m[_k] = round(float(_v.mean()), 1)
+        print(f"[eval] 相机均值 {_m}", flush=True)
+
         crate0 = object_pose(env, "crate")
-        banana0 = object_pose(env, "banana")
+        OBJ = args_cli.object
+        banana0 = object_pose(env, OBJ)
         print(
             f"\n[eval] === episode {ep}/{args_cli.episodes} ===\n"
-            f"[eval] 初始 香蕉 {np.round(banana0, 3)}  收纳盒 {np.round(crate0, 3)}",
+            f"[eval] 初始 {OBJ} {np.round(banana0, 3)}  收纳盒 {np.round(crate0, 3)}",
             flush=True,
         )
 
+        main._gphase, main._gcnt = 0, 0
         chunk = None
         traj = []
         best_z = -1e9
         parked = False
         park_cnt = 0
         for step in range(args_cli.max_steps):
+            if args_cli.record_dir and step % 3 == 0:
+                _rec = os.path.join(args_cli.record_dir, f"ep{ep}")
+                os.makedirs(_rec, exist_ok=True)
+                _o2 = obs["policy"] if "policy" in obs else obs
+                for _c in CAMERAS:
+                    if _c not in _o2:
+                        continue
+                    _im = _o2[_c]
+                    _im = _im[0].cpu().numpy() if torch.is_tensor(_im) else np.asarray(_im)
+                    Image.fromarray(np.asarray(_im, dtype=np.uint8)).save(
+                        os.path.join(_rec, f"{_c}_{step:05d}.png"))
             if step % args_cli.horizon == 0:
                 images, state = obs_to_request(obs["policy"])
                 chunk = client.infer(images, state)
@@ -391,7 +388,14 @@ def main() -> int:
                     rj = ra.data.joint_pos[0].cpu().numpy()
                     ee_i = ra.find_bodies("gripper")[0][0]
                     ee = ra.data.body_pos_w[0, ee_i].cpu().numpy()
-                    bn = env.scene["banana"].data.root_pos_w[0].cpu().numpy()
+                    bn = env.scene[OBJ].data.root_pos_w[0].cpu().numpy()
+                    la = env.scene["left_arm"]
+                    lj = np.degrees(la.data.joint_pos[0].cpu().numpy())
+                    _g = float(lj[5])
+                    print(f"[dbg2] step {step:4d} 左夹爪={_g:6.1f}° 左臂pan={lj[0]:6.1f} lift={lj[1]:6.1f} "
+                          f"elbow={lj[2]:6.1f} wflex={lj[3]:6.1f} 夹爪动作={float(chunk[0,7]):+.4f} "
+                          f"茄子z={float(bn[2]):.3f}", flush=True)
+                    bn = env.scene[OBJ].data.root_pos_w[0].cpu().numpy()
                     print(
                         f"[dbg] step {step:4d} chunk|a|max={float(np.abs(chunk).max()):.4f}"
                         f" 右臂(deg) {np.round(np.degrees(rj), 1).tolist()}"
@@ -410,6 +414,47 @@ def main() -> int:
                     )
 
             act = chunk[step % args_cli.horizon]
+            if args_cli.scripted_grip:
+                la = env.scene["left_arm"]
+                ee_l = la.data.body_pos_w[0, la.find_bodies("gripper")[0][0]].cpu().numpy()
+                obj_p = env.scene[OBJ].data.root_pos_w[0].cpu().numpy()
+                crate_p = crate0
+                gdeg = float(np.degrees(la.data.joint_pos[0, 5].cpu()))
+                d_obj = float(np.linalg.norm(ee_l - obj_p))
+                d_box = float(np.linalg.norm(obj_p[:2] - crate_p[:2]))
+                gph = getattr(main, "_gphase", 0)
+                gcnt = getattr(main, "_gcnt", 0)
+                g_act = None                      # None = 用策略自己的输出
+                if gph == 0:                      # 接近：完全交给策略
+                    if d_obj < 0.070:
+                        gph, gcnt = 1, 0
+                elif gph == 1:                    # 张开（贴近后）
+                    g_act = +0.15 if gdeg < 70 else 0.0
+                    gcnt += 1
+                    if gdeg >= 68 or gcnt >= 25:
+                        gph, gcnt = 2, 0
+                elif gph == 2:                    # 闭合抓取
+                    g_act = -0.05 if gdeg > 3 else 0.0
+                    gcnt += 1
+                    if gcnt >= 35:
+                        gph, gcnt = 3, 0
+                elif gph == 3:                    # 夹住搬运
+                    g_act = 0.0
+                    if obj_p[2] > 0.70 and d_box < 0.09:
+                        gph, gcnt = 4, 0
+                elif gph == 4:                    # 释放
+                    g_act = +0.15 if gdeg < 75 else 0.0
+                    gcnt += 1
+                    if gcnt >= 35:
+                        gph, gcnt = 5, 0
+                else:
+                    g_act = 0.0
+                main._gphase, main._gcnt = gph, gcnt
+                if g_act is not None:
+                    act = np.array(act, dtype=np.float32).copy()
+                    act[7] = g_act
+            if args_cli.action_scale != 1.0:
+                act = np.asarray(act, dtype=np.float32) * args_cli.action_scale
             action = torch.from_numpy(np.asarray(act, dtype=np.float32)).unsqueeze(0).to(env.device)
             obs, _, term, trunc, _ = env.step(action)
 
@@ -429,10 +474,10 @@ def main() -> int:
                     if isinstance(_img, torch.Tensor):
                         _img = _img[0].cpu().numpy()
                     Image.fromarray(np.asarray(_img, dtype=np.uint8)).save(
-                        os.path.join(_rec, f"{cam}_{rec_base + step:05d}.png")
+                        os.path.join(_rec, f"{cam}_{step:05d}.png")
                     )
 
-            banana = object_pose(env, "banana")
+            banana = object_pose(env, OBJ)
             traj.append(banana.copy())
             best_z = max(best_z, float(banana[2]))
 
@@ -443,10 +488,10 @@ def main() -> int:
                 # 且连续 5 步都满足，避免抖动误触发
                 # 判成功要更严：横向在盒内 + 高度低于盒沿 + 香蕉基本静止（说明已脱手落稳）
                 try:
-                    _bv = float(np.linalg.norm(env.scene["banana"].data.root_lin_vel_w[0, :3].cpu().numpy()))
+                    _bv = float(np.linalg.norm(env.scene[OBJ].data.root_lin_vel_w[0, :3].cpu().numpy()))
                 except Exception:
                     _bv = 0.0
-                _low = crate0[2] - 0.12 < banana[2] < crate0[2] + 0.04  # 盒内落底 ≈ 盒心 z（+0.01）
+                _low = crate0[2] - 0.12 < banana[2] < crate0[2] - 0.02
                 _still = _bv < 0.10
                 _in_box = bool(_d < 0.11 and _low and _still)
                 park_cnt = park_cnt + 1 if _in_box else 0
@@ -461,7 +506,7 @@ def main() -> int:
                         args_cli.park_steps,
                         record_dir=args_cli.record_dir,
                         ep=ep,
-                        record_offset=rec_base + step + 1,
+                        record_offset=step + 1,
                     )
                     if args_cli.drive_park:
                         goal = [float(v) for v in args_cli.park_goal.split(",")]
@@ -469,24 +514,37 @@ def main() -> int:
                         drive_to_pose(
                             env, chassis, goal, args_cli.drive_max_steps,
                             record_dir=args_cli.record_dir, ep=ep,
-                            record_offset=rec_base + step + 1 + args_cli.park_steps,
+                            record_offset=step + 1 + args_cli.park_steps,
                         )
                     break
             if args_cli.dump_every and step % args_cli.dump_every == 0:
                 d = np.linalg.norm(banana[:2] - crate0[:2])
                 print(
-                    f"[eval] ep{ep} step {step:4d} 香蕉 {np.round(banana, 3)} 离盒心 {d:.3f} m 峰值z {best_z:.3f}",
+                    f"[eval] ep{ep} step {step:4d} {OBJ} {np.round(banana, 3)} 离盒心 {d:.3f} m 峰值z {best_z:.3f}",
                     flush=True,
                 )
             if bool(term[0]) or bool(trunc[0]):
                 print(f"[eval] 终止于 step {step}", flush=True)
                 break
 
-        banana = object_pose(env, "banana")
+        banana = object_pose(env, OBJ)
         dxy = float(np.linalg.norm(banana[:2] - crate0[:2]))
-        inside = bool(dxy < 0.13 and banana[2] > crate0[2] - 0.10)
+        if getattr(args_cli, "strict", False):
+            _v = 0.0
+            try:
+                _v = float(np.linalg.norm(env.scene[OBJ].data.root_lin_vel_w[0, :3].cpu().numpy()))
+            except Exception:
+                pass
+            _zlo = args_cli.strict_zlo if args_cli.strict_zlo is not None else crate0[2] - 0.12
+            _zhi = args_cli.strict_zhi if args_cli.strict_zhi is not None else crate0[2] - 0.02
+            _low = _zlo < banana[2] < _zhi
+            inside = bool(dxy < args_cli.strict_dxy and _low and _v < 0.10)
+            print(f"[eval] 严格判据：横向 {dxy:.3f} m（<{args_cli.strict_dxy}）｜ 高度 {banana[2]:.3f}"
+                  f"（{_zlo:.3f}~{_zhi:.3f}）｜ 速度 {_v:.3f} m/s", flush=True)
+        else:
+            inside = bool(dxy < 0.13 and banana[2] > crate0[2] - 0.10)
         print(
-            f"[eval] ep{ep} 结束：香蕉 {np.round(banana, 3)}  离盒心 {dxy:.3f} m  "
+            f"[eval] ep{ep} 结束：{OBJ} {np.round(banana, 3)}  离盒心 {dxy:.3f} m  "
             f"峰值 z {best_z:.3f}  {'✅ 在盒内' if inside else '❌ 未入盒'}",
             flush=True,
         )
