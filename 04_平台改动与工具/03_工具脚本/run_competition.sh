@@ -101,3 +101,4 @@ else
 fi
 
 echo "== 完成（开车 rc=$DRIVE_RC，抓取 rc=$RC，停车 rc=$PARK_RC）日志：$LOG =="
+exit $RC

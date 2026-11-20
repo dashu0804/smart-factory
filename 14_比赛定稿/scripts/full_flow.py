@@ -43,7 +43,7 @@ parser.add_argument("--banana_port", type=int, default=5556)
 parser.add_argument("--banana_horizon", type=int, default=10)
 parser.add_argument("--banana_max_steps", type=int, default=700)
 parser.add_argument("--egg_port", type=int, default=5557)
-parser.add_argument("--egg_horizon", type=int, default=5)
+parser.add_argument("--egg_horizon", type=int, default=10)   # 第六版定稿值；第五版才是 5
 parser.add_argument("--egg_max_steps", type=int, default=1600)
 # 位姿
 parser.add_argument("--spawn", type=str, default="0.45,2.55,0.0")

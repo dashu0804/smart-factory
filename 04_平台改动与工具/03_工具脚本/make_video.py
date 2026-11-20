@@ -1,4 +1,4 @@
-"""把评测录下的三路相机 PNG 帧拼成视频（front + right_wrist 左右并排）。"""
+"""把评测/串联录下的三路相机 PNG 帧拼成视频（front + left_wrist + right_wrist 横排）。"""
 import argparse, glob, os, sys
 import numpy as np
 from PIL import Image
@@ -18,9 +18,14 @@ if n == 0:
     sys.exit("没找到帧")
 print(f"[video] {a.dir}: 每路 {n} 帧 (front={len(files['front'])})")
 
+# 三路全拼：front 在最左（全局视角），随后 left_wrist / right_wrist
+# 顺序可按需调整，但三路都要有，缺哪路就跳过哪路（不静默丢成两路）
+ORDER = [c for c in ("front", "left_wrist", "right_wrist") if files.get(c)]
+if len(ORDER) < 3:
+    print(f"[video] ⚠ 只找到 {len(ORDER)} 路：{ORDER}")
 panels = []
 for i in range(n):
-    row = [np.asarray(Image.open(files[c][i]).convert("RGB")) for c in ("front", "right_wrist")]
+    row = [np.asarray(Image.open(files[c][i]).convert("RGB")) for c in ORDER]
     panels.append(np.hstack(row))
 print(f"[video] 合成 {len(panels)} 帧，尺寸 {panels[0].shape}")
 

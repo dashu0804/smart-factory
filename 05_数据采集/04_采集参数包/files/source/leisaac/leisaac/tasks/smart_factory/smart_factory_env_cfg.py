@@ -401,10 +401,32 @@ RANDOMIZE_BANANA = os.environ.get("LEISAAC_RANDOMIZE_BANANA", "0") != "0"
 #:     → 摆位只在"距右臂基座 ≤0.36 m"的圈内，所以 x **只往机器人这侧偏**；
 #:   · 台面可用范围 X ∈ [2.10, 2.47]、Y ∈ [0.28, 1.42]（层板比架子小一圈）；
 #:   · 收纳盒在 y=0.85、+Y 端到 1.021（含提手），香蕉 y 最小取 1.110 才不打架。
-BANANA_DX_RANGE = (0.015, 0.075)  # x 偏移（m）：只会更靠近机器人
-BANANA_DY_RANGE = (-0.116, 0.044)  # y 偏移（m）：沿架子长轴 16 cm 的范围
+#: 2026-11-14：**小范围抖动采集**用环境变量覆盖（默认值保持原样，行为不变）。
+#: 目的是让模型学会"看到偏了一点就自己修正"，而不是记住一条精确轨迹 ——
+#: 实测这版模型对 0.38/255 的渲染差异都会跑偏。推荐小抖动：
+#:   LEISAAC_RANDOMIZE_BANANA=1 LEISAAC_BANANA_YAW=4 \
+#:   LEISAAC_BANANA_DX_MIN=0.0 LEISAAC_BANANA_DX_MAX=0.02 LEISAAC_BANANA_DY_HALF=0.015
+BANANA_DX_RANGE = (
+    float(os.environ.get("LEISAAC_BANANA_DX_MIN", "0.015")),
+    float(os.environ.get("LEISAAC_BANANA_DX_MAX", "0.075")),
+)  # x 偏移（m）：默认只会更靠近机器人
+_DY_HALF = os.environ.get("LEISAAC_BANANA_DY_HALF")
+BANANA_DY_RANGE = (
+    (-float(_DY_HALF), float(_DY_HALF))
+    if _DY_HALF is not None
+    else (-0.116, 0.044)
+)  # y 偏移（m）：默认沿架子长轴 16 cm 的范围
 #: 香蕉绕 Z 的随机角度（度 ±）。长轴原本沿 X（正对机械臂的开口方向），转一点更真实。
 BANANA_YAW_DEG = float(os.environ.get("LEISAAC_BANANA_YAW", "25"))
+
+# ── 机器人（底盘）出生位姿抖动：每条 demo 换一个停车点 ─────────────────────────
+#: 为什么要抖"车"而不是只抖香蕉（实测 2026-11-15）：香蕉抖动只改"相对位姿"，
+#: 背景（架子/墙面/光线）在每个 episode 里**完全不变**；而比赛里导航停车必然有
+#: 1~4 cm / 0.5° 误差，背景会跟着变 → 模型把背景也背下来了，车挪 1.8 mm 就崩。
+#: 抖车能让背景一起变，才真正对上"车没停准"的分布。
+#:   LEISAAC_ROBOT_JITTER_MM=10 LEISAAC_ROBOT_JITTER_YAW=1.0
+ROBOT_JITTER_M = float(os.environ.get("LEISAAC_ROBOT_JITTER_MM", "0")) / 1000.0
+ROBOT_JITTER_YAW_DEG = float(os.environ.get("LEISAAC_ROBOT_JITTER_YAW", "0"))
 
 
 def _yaw_quat_xyzw(angle: float) -> tuple[float, float, float, float]:
@@ -468,13 +490,107 @@ def randomize_banana_pose(env, env_ids) -> None:
     )
 
 
+def randomize_robot_pose(env, env_ids) -> None:
+    """把"底盘 + 两条臂 + 碰撞体"的出生位姿整体平移/转一点（每条 demo 换一个停车点）。
+
+    必须在 `reset_scene_to_default` **之前**改 cfg 里的 init_state —— 复位时才会按新值生成。
+    """
+    if ROBOT_JITTER_M <= 0.0 and ROBOT_JITTER_YAW_DEG <= 0.0:
+        return
+    import torch  # noqa: F401  （保持与其他函数一致的导入时机）
+
+    rng = getattr(env, "_banana_pose_rng", None)
+    if rng is None:
+        rng = np.random.default_rng(int(os.environ.get("LEISAAC_LAYOUT_SEED", "0")))
+        env._banana_pose_rng = rng
+
+    dx, dy = rng.uniform(-ROBOT_JITTER_M, ROBOT_JITTER_M, size=2)
+    dyaw = np.radians(rng.uniform(-ROBOT_JITTER_YAW_DEG, ROBOT_JITTER_YAW_DEG))
+
+    body_x = ROBOT_START_XY[0] + float(dx)
+    body_y = ROBOT_START_XY[1] + float(dy)
+    body_yaw = ROBOT_START_YAW_DEG + float(np.degrees(dyaw))
+    arm_yaw = body_yaw + ARM_REL_YAW_DEG
+
+    for name, offset in (("left_arm", LEFT_ARM_OFFSET_BODY), ("right_arm", RIGHT_ARM_OFFSET_BODY)):
+        adx, ady = body_frame_to_world((offset[0], offset[1]), body_yaw)
+        cfg = getattr(env.cfg.scene, name)
+        cfg.init_state.pos = (body_x + adx, body_y + ady, offset[2])
+        cfg.init_state.rot = yaw_to_quat_xyzw(arm_yaw)
+
+    cdx, cdy = body_frame_to_world((BODY_COLLIDER_OFFSET_BODY[0], BODY_COLLIDER_OFFSET_BODY[1]), body_yaw)
+    cc = env.cfg.scene.body_collider
+    cc.init_state.pos = (body_x + cdx, body_y + cdy, BODY_COLLIDER_OFFSET_BODY[2])
+    cc.init_state.rot = yaw_to_quat_xyzw(body_yaw)
+
+    print(
+        f"[layout] 机器人随机停车 → ({body_x:.3f}, {body_y:.3f}) "
+        f"yaw={body_yaw:.2f}°（相对默认位 {dx:+.3f}, {dy:+.3f} m，转 {np.degrees(dyaw):+.2f}°）",
+        flush=True,
+    )
+
+
+#: 搬箱数采模式：把香蕉和茄子先放进收纳盒里（盒+货总重 0.35+0.12+0.25=0.72 kg），
+#: 让"搬箱"数据和比赛真实情况一致 —— 盒子里有货，重心偏移、行走时会晃。
+CRATE_LOADED = os.environ.get("LEISAAC_CRATE_LOADED", "0") == "1"
+
+
+def load_crate_with_goods(env, env_ids) -> None:
+    """把香蕉、茄子塞进收纳盒里（搬箱数采用）。
+
+    只在 `LEISAAC_CRATE_LOADED=1` 时生效；写完后两个物体会自己落到盒底。
+    """
+    if not CRATE_LOADED:
+        return
+    import torch
+
+    ids = torch.as_tensor(env_ids, dtype=torch.long, device=env.device).reshape(-1)
+    if ids.numel() == 0:
+        return
+
+    crate = env.scene["crate"]
+    cpose = crate.data.default_root_state[ids, :7].clone()  # (n,7) 世界系
+
+    # 盒内可放区域：内腔约 0.18(Y) x 0.28(Y长向)，先悬空 5 cm 让它落下去
+    slot = {
+        "banana": (-0.015, -0.055, 90.0),   # 长轴顺着盒子长边
+        "eggplant": (0.020, 0.070, 0.0),
+    }
+    for name, (ox, oy, yaw_deg) in slot.items():
+        obj = env.scene[name]
+        pose = obj.data.default_root_state[ids, :7].clone()
+        pose[:, 0] = cpose[:, 0] + ox
+        pose[:, 1] = cpose[:, 1] + oy
+        pose[:, 2] = cpose[:, 2] + 0.06
+        quat = np.stack(
+            [_quat_mul_xyzw(_yaw_quat_xyzw(np.radians(yaw_deg)), q) for q in pose[:, 3:7].detach().cpu().numpy()]
+        )
+        pose[:, 3:7] = torch.as_tensor(quat, dtype=torch.float32, device=env.device)
+        obj.write_root_pose_to_sim_index(root_pose=pose, env_ids=ids)
+        obj.write_root_velocity_to_sim_index(
+            root_velocity=torch.zeros((ids.numel(), 6), dtype=torch.float32, device=env.device),
+            env_ids=ids,
+        )
+    print(
+        f"[layout] 搬箱模式：香蕉/茄子已放入收纳盒（盒中心 "
+        f"x={cpose[0, 0].item():.3f} y={cpose[0, 1].item():.3f}，总重 0.72 kg）",
+        flush=True,
+    )
+
+
 def reset_scene_with_random_banana(env, env_ids) -> None:
     """先按配置把场景写回默认位（模板的 reset_all 干的事），再把香蕉随机摆一下。
 
     ★ 顺序不能反：`reset_scene_to_default` 会把香蕉写回默认位。
+    ★ 车的出生位姿抖动必须在 reset 之前改 cfg（见 `randomize_robot_pose`）。
     """
+    randomize_robot_pose(env, env_ids)
     mdp.reset_scene_to_default(env, env_ids)
-    randomize_banana_pose(env, env_ids)
+    if CRATE_LOADED:
+        # 搬箱数采：货在盒里，不再把香蕉摆到台面上
+        load_crate_with_goods(env, env_ids)
+    else:
+        randomize_banana_pose(env, env_ids)
 
 
 @configclass

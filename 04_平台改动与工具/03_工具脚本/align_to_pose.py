@@ -8,7 +8,7 @@
     python3 tools/align_to_pose.py --x 2.70 --y 0.95 --yaw 3.1416
     python3 tools/align_to_pose.py --x 2.70 --y 0.95 --yaw 3.1416 --tol_xy 0.002 --tol_yaw 0.002
 
-退出码：0 = 收敛；1 = 超时；2 = 无 /odom 数据。
+退出码：0 = 达到 PASS 门槛；1 = 未达 PASS 门槛（收敛但残差超 4 mm/0.05° 也返回 1）；2 = 无 /odom 数据。
 """
 from __future__ import annotations
 
