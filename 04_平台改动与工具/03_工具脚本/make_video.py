@@ -13,7 +13,8 @@ a = p.parse_args()
 
 cams = ["front", "right_wrist", "left_wrist"]
 files = {c: sorted(glob.glob(os.path.join(a.dir, f"{c}_*.png"))) for c in cams}
-n = min(len(v) for v in files.values())
+files = {c: v for c, v in files.items() if v}          # 只保留有帧的相机（单/双路录像也能合成）
+n = min(len(v) for v in files.values()) if files else 0
 if n == 0:
     sys.exit("没找到帧")
 print(f"[video] {a.dir}: 每路 {n} 帧 (front={len(files['front'])})")

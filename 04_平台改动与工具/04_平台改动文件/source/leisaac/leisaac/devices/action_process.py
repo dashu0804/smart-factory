@@ -133,7 +133,7 @@ def init_action_cfg(action_cfg, device):
             open_command_expr={"gripper": 1.0},
             close_command_expr={"gripper": 0.01},
         )
-    elif device in ["bi-keyboard", "bi-gamepad"]:
+    elif device in ["bi-keyboard", "bi-gamepad", "bi-keyboard-sync"]:
         # 双臂键盘/手柄：**每臂 8 维**（末端位姿增量 6 + shoulder_pan 1 + 夹爪 1），合计 16 维。
         # 结构与单臂的 `keyboard` 分支逐项一致，只是实体换成 left_arm / right_arm
         # —— 单臂那支写死了 `asset_name="robot"`，双臂场景里没有这个实体（实测 KeyError）。
