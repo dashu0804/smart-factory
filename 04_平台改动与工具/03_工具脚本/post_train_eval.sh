@@ -24,7 +24,7 @@ echo "[eval] 服务端就绪 (pid $SVPID, port $PORT)"
 
 run_eval() {
   "$HOME/isaac-sim-6.0.1/python.sh" scripts/evaluation/eval_act_smartfactory.py \
-    --headless --episodes "$EPS" --max_steps 700 --horizon 20 \
+    --headless --episodes "$EPS" --max_steps 700 --horizon ${HORIZON:-10} \
     --start_x 2.70 --start_y 0.95 --start_yaw 3.1416 \
     --save_frames --record_dir "${OUT}_rec" --out "$OUT" "$@" 2>&1 | tee "$OUT.log" | grep -E "首包动作|结束|成功率"
   return "${PIPESTATUS[0]}"

@@ -2,8 +2,9 @@
 # 茄子 v6 + 香蕉 3.7 全流程串联（跳过搬箱）
 #   出生点 → 茄子作业位 → 夹茄子入盒 → 香蕉作业位 → 夹香蕉入盒 → 停放区
 #
-# 用法：bash run_full_flow_v6.sh [输出目录名]
-#   冒烟：ONLY=egg bash run_full_flow_v6.sh smoke_egg
+# 用法：bash tools/run_full_flow.sh [输出目录名]
+#   冒烟：ONLY=egg bash tools/run_full_flow.sh smoke_egg
+#   换序：ORDER=banana_first bash tools/run_full_flow.sh <名字>
 set -uo pipefail
 
 ROOT="$HOME/leisaac"
