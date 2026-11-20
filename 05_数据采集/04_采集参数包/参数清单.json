@@ -272,6 +272,19 @@
       "why": "原平台 A/D 每帧转 0.15 rad ≈ 8.6°，30 Hz 下一秒 258°，无法精确对位，只能“点一下松手”地蹭——这是采集数据里 20~30% 帧动作全 0（点控）的来源。乘 0.35 后 0.0525 rad ≈ 3.0°/帧，可按住连续微调。只作用于 shoulder_pan；W/S、Q/E、J/L、K/I、U/O 全部不变。",
       "depends": "P02 的 files 版 bi_so101_keyboard.py / so101_keyboard.py 已含 pan_sensitivity 支持（默认 1.0 = 官方原样）",
       "verify": "grep -n 'LEISAAC_PAN_SENSITIVITY' reproduce/collect.env   # 应为 =0.35"
+    },
+    {
+      "id": "P22",
+      "title": "作业位姿抖动（采集时给底盘加随机偏置）",
+      "file": "scripts/environments/ros2_chassis_teleop.py",
+      "type": "env",
+      "values": {
+        "LEISAAC_JITTER_MM": "0（采集时 20）",
+        "LEISAAC_JITTER_YAW": "0（采集时 2.0）",
+        "LEISAAC_LAYOUT_SEED": "0（按会话换）"
+      },
+      "why": "模型对停车误差极敏感：第五版 30 条单一位姿数据在 2 mm 偏差下只有 50%、20 mm 偏差 20%。2026-11-19 起采集时给每条示范的作业位姿加 ±20 mm / ±2° 随机偏置（三个会话共 156 个唯一位姿采样、新增 50 条抖动示范），第六版在 20 mm 偏差下达到 100%。默认 0 表示关闭，行为与未打补丁一致；同一 seed 重启会话会重复同一组位姿，多次采集须逐会话换种子。",
+      "verified": "2026-11-19：关闭时连续 4 次 reset 位姿跨度 0.0 mm；开启 ±20 mm/±2° 时跨度 37.8 mm / 0.837°"
     }
   ],
   "runtime_env": [
