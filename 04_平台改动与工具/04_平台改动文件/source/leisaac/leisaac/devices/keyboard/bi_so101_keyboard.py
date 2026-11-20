@@ -112,6 +112,15 @@ class BiSO101Keyboard(Device):
 
         # 闭爪锁存：按一下 O 就持续夹紧（松手也夹住），按 U 才松开。
         # 关掉：`export LEISAAC_GRIP_LATCH=0`
+        # 未被选中的那条臂"锁住不动"：增量动作的 target = 当前位姿 + 动作，
+        # 动作给 0 时 PD 误差恒为 0 → 那条臂等于**完全泄力**，一抬箱子就被拽塌。
+        # 这里每帧给它一个"往冻结位姿回"的修正量，让它保持有劲。
+        self._hold_enabled = os.environ.get("LEISAAC_HOLD_INACTIVE", "1") != "0"
+        self._hold_gain = float(os.environ.get("LEISAAC_HOLD_GAIN", "0.35"))
+        self._hold_pos = {"left": None, "right": None}   # (pos_w, quat_w, pan_rad)
+        # 搬箱"辅助抓取"请求：主循环看到 True 就把两臂自动摆到抓取姿势并闭爪
+        self.assist_requested = False
+
         self._grip = GripperLatch(
             enabled=os.environ.get("LEISAAC_GRIP_LATCH", "1") != "0",
             # 夹紧预压（rad）：实测力矩 ≈ 2×17.8×preload，0.02 ≈ 0.7 N·m。
@@ -138,6 +147,7 @@ class BiSO101Keyboard(Device):
         self._display_controls_table.add_row(["S", "backward"])
         self._display_controls_table.add_row(["A", "left (shoulder_pan)"])
         self._display_controls_table.add_row(["D", "right (shoulder_pan)"])
+        self._display_controls_table.add_row(["F", "assist grasp (crate): auto pose + close"])
         self._display_controls_table.add_row(["Q", "up"])
         self._display_controls_table.add_row(["E", "down"])
         self._display_controls_table.add_row(["J", "rotate_left"])
@@ -156,6 +166,72 @@ class BiSO101Keyboard(Device):
     def active_side(self) -> str:
         return self._active_side
 
+    # ── 未选中臂的"锁住" ──────────────────────────────────────────────────
+    def _arm_joint_idx(self, asset, name: str = "shoulder_pan") -> int:
+        idx = getattr(self, "_pan_idx", {})
+        key = id(asset)
+        if key not in idx:
+            idx[key] = asset.find_joints(name)[0][0]
+            self._pan_idx = idx
+        return idx[key]
+
+    def _snapshot_hold(self, side: str) -> None:
+        """把该臂当前末端位姿记成"冻结位姿"，之后它要一直待在这儿。"""
+        asset, body_idx = self._arms[side]
+        pos = asset.data.body_pos_w[:, body_idx]
+        quat = asset.data.body_quat_w[:, body_idx]
+        pos = pos.torch if hasattr(pos, "torch") else pos
+        quat = quat.torch if hasattr(quat, "torch") else quat
+        pan = asset.data.joint_pos[:, self._arm_joint_idx(asset)]
+        pan = pan.torch if hasattr(pan, "torch") else pan
+        self._hold_pos[side] = (
+            pos[0].detach().clone(),
+            quat[0].detach().clone(),
+            pan[0].detach().clone(),
+        )
+
+    def _hold_delta(self, side: str) -> "np.ndarray | None":
+        """算出"回到冻结位姿"的增量（基座系，与 `_convert_delta_from_frame` 的输出同尺度）。"""
+        if not self._hold_enabled:
+            return None
+        st = self._hold_pos.get(side)
+        if st is None:
+            # 首次用到这条臂时就地冻结（开局两条臂都能被锁住，不必先切一次臂）
+            self._snapshot_hold(side)
+            st = self._hold_pos.get(side)
+            if st is None:
+                return None
+        import torch
+        from isaaclab.utils import math as math_utils
+
+        tgt_pos, tgt_quat, tgt_pan = st
+        asset, body_idx = self._arms[side]
+        cur_pos = asset.data.body_pos_w[:, body_idx]
+        cur_quat = asset.data.body_quat_w[:, body_idx]
+        cur_pan = asset.data.joint_pos[:, self._arm_joint_idx(asset)]
+        cur_pos = cur_pos.torch if hasattr(cur_pos, "torch") else cur_pos
+        cur_quat = cur_quat.torch if hasattr(cur_quat, "torch") else cur_quat
+        cur_pan = cur_pan.torch if hasattr(cur_pan, "torch") else cur_pan
+
+        # 位置误差（世界系；SO101 基座朝向为单位四元数，基座系≈世界系）
+        dpos = (tgt_pos - cur_pos[0]) * self._hold_gain
+        # 姿态误差：q_err = q_tgt * conj(q_cur)，取旋转向量
+        q_err = math_utils.quat_mul(tgt_quat.unsqueeze(0), math_utils.quat_conjugate(cur_quat))[0]
+        # 保证 w>=0，避免走"长路径"
+        if float(q_err[3]) < 0.0:
+            q_err = -q_err
+        rot = math_utils.axis_angle_from_quat(q_err.unsqueeze(0))[0] * self._hold_gain
+        # 肩转误差要走最短路径
+        dpan = float(tgt_pan - cur_pan[0])
+        dpan = (dpan + np.pi) % (2.0 * np.pi) - np.pi
+        dpan *= self._hold_gain
+
+        out = np.zeros(8, dtype=np.float32)
+        out[0:3] = np.clip(dpos.detach().cpu().numpy(), -0.05, 0.05)
+        out[3:6] = np.clip(rot.detach().cpu().numpy(), -0.20, 0.20)
+        out[6] = float(np.clip(dpan, -0.30, 0.30))
+        return out
+
     def get_device_state(self):
         """返回 16 维增量 [左臂 8, 右臂 8]（各臂已从 gripper 系转到该臂基座系）。"""
         left_asset, left_idx = self._arms["left"]
@@ -165,6 +241,17 @@ class BiSO101Keyboard(Device):
         right = self._convert_delta_from_frame(self._delta["right"].copy(), right_asset, right_idx)
         # 闭爪锁存的增量是"每步现算"的（要看夹爪当前角度），所以放在坐标系转换之后、
         # 直接叠加到每臂第 7 维上（`_convert_delta_from_frame` 对 6: 维是原样透传）。
+        # 未选中的那条臂：锁住不动（否则动作=0 → PD 误差=0 → 完全泄力）
+        for side, asset in (("left", left_asset), ("right", right_asset)):
+            if side == self._active_side:
+                continue
+            held = self._hold_delta(side)
+            if held is not None:
+                if side == "left":
+                    left = held
+                else:
+                    right = held
+
         for side, vec, asset in (("left", left, left_asset), ("right", right, right_asset)):
             g = self._grip.step(side, _read_joint_angle(asset, self._jaw_idx[side]))
             if g != 0.0:
@@ -200,10 +287,19 @@ class BiSO101Keyboard(Device):
         self._pressed.clear()
         self._held_frames.clear()
         self._grip.clear()
+        self._hold_pos["left"] = None
+        self._hold_pos["right"] = None
 
     # ── 按键 ──────────────────────────────────────────────────────────────────
     def _toggle_side(self):
+        prev = self._active_side
         self._active_side = "right" if self._active_side == "left" else "left"
+        # 换下来的那条臂：把当前位姿记成"冻结位姿"，它要靠 hold 增量一直待在这儿
+        try:
+            self._snapshot_hold(prev)
+            print(f"[bi-keyboard] {prev} 臂已锁定在当前位姿（保持力矩）", flush=True)
+        except Exception as exc:  # 初始化未完成时忽略
+            print(f"[bi-keyboard] 锁定 {prev} 臂失败：{exc}", flush=True)
         # 切臂时**不清零**已有缓冲：另一条臂的残留增量靠"松键减量"自然归零
         # （`_pressed` 记了每条 key 属于哪条臂，所以不会串到新臂上）。
         print(f"[bi-keyboard] 现在控制 **{self._active_side}** 臂")
@@ -228,6 +324,10 @@ class BiSO101Keyboard(Device):
             if name == "U":
                 # 开爪 = 解锁；同时照常立即张开（按住 U 会持续张开）
                 self._grip.on_open(self._active_side)
+            if name in ("F",):
+                self.assist_requested = True
+                print("[bi-keyboard] 已请求辅助抓取（F）→ 两臂将自动就位并闭爪", flush=True)
+                return
             if name in ("0", "NUM_0", "NUMPAD_0"):
                 # 应急"松开所有键"：万一某个键的 keyup 丢了、臂一直在飘，按一下就归零
                 self._delta["left"][:] = 0.0
